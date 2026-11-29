@@ -39,6 +39,18 @@ def list_parts(date):
         if len(units) >= d.get("total", 0) or not d.get("data"):
             break
         page += 1
+    # weekly-portion lessons kept as program chapters (type 20) in a daily-lesson collection: treated as parts
+    # (user, 2026-11-28: g7s88KmM / jYn5cZuL were missed)
+    for u in _get("/content_units/", content_type="VIDEO_PROGRAM_CHAPTER", start_date=date, end_date=date,
+                  page_size=100).get("data") or []:
+        if u["uid"] in {x["uid"] for x in units}:
+            continue
+        cols = _get("/content_units/%d/collections/" % u["id"]) or []
+        if not any(c["collection"]["type_id"] == 1 for c in cols):
+            continue
+        names = [f["name"].lower() for f in _get("/content_units/%d/files/" % u["id"]) or []]
+        if any("parash" in n and "_rav_" in n for n in names):
+            units.append(u)
     for uid in sorted(EXTRA_UIDS - {u["uid"] for u in units}):
         for u in _get("/content_units/", query=uid).get("data") or []:
             if u["uid"] == uid and str((u.get("properties") or {}).get("film_date", ""))[:10] == date:
