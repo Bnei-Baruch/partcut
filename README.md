@@ -8,7 +8,7 @@ For every part it produces two files:
 | File | Where | Content |
 |---|---|---|
 | `mlt_s_<part>.mp4` | `/backup/files/sources/Y/M/D` (local, not published) | stream-copy cut of the full lesson: interlaced 1080, all audio (src first) |
-| `mlt_o_<part>.mp4` | `/backup/files/kmedia/Y/M/D` + stp.kab.sh, published as HLS | video re-encoded from the original mpg (yadif, lanczos 1080p + 360p on the GPU, h264_qsv, `fHD`/`nHD`), Hebrew first, no src |
+| `mlt_o_<part>.mp4` | stp.kab.sh `/backup/files/kmedia/Y/M/D`, published as HLS (no local copy; `PARTCUT_KEEP_LOCAL_O=1` keeps one) | video re-encoded from the original mpg (yadif, lanczos 1080p + 360p on the GPU, h264_qsv, `fHD`/`nHD`), Hebrew first, no src |
 
 ## Workflow
 

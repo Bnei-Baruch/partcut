@@ -218,10 +218,7 @@ def register(row, dry_run=True):
     o_file = _mdb_file(o_meta["sha1"])
     if not o_file.get("published") or (o_file.get("properties") or {}).get("url") != p["publish_url"]:
         raise RuntimeError("mlt_o not published as expected: %s" % o_file)
-    os.makedirs(os.path.dirname(p["o_dest"]), exist_ok=True)
-    shutil.copyfile(row["o_staging"], p["o_dest"] + ".part")
-    os.chmod(p["o_dest"] + ".part", 0o644)
-    os.replace(p["o_dest"] + ".part", p["o_dest"])
+    _local_o(row["o_staging"], p["o_dest"])
 
     return {"sid": sid, "mlt_s": {"id": s_file["id"], "uid": s_file["uid"], "path": p["s_dest"]},
             "mlt_o": {"id": o_file["id"], "uid": o_file["uid"], "path": p["o_dest"]},
@@ -290,10 +287,8 @@ def replace_o(row, dry_run=True):
     oldnow = mdb._get("/files/%d/" % old["id"])
     if not new.get("published") or (new.get("properties") or {}).get("url") != url or oldnow.get("published"):
         raise RuntimeError("publish state unexpected: new=%s old_published=%s" % (new, oldnow.get("published")))
-    # 5. local copy + WFDB
-    shutil.copyfile(row["o_staging"], reg["mlt_o"]["path"] + ".part")
-    os.chmod(reg["mlt_o"]["path"] + ".part", 0o644)
-    os.replace(reg["mlt_o"]["path"] + ".part", reg["mlt_o"]["path"])
+    # 5. local copy (if kept) + WFDB
+    _local_o(row["o_staging"], reg["mlt_o"]["path"])
     rec = requests.get("%s/source/%s" % (config.WFDB, sid), timeout=30).json()
     rec["source"]["kmedia"].update(o_meta, file_uid=new["uid"])
     rec["source"]["languages"] = {l: True for l in langs3}
@@ -322,6 +317,34 @@ def unit_duration(row, dry_run=True):
     if now != new:
         raise RuntimeError("%s: unit duration is %s after writing %s" % (row["part_uid"], now, new))
     return old, new, True
+
+
+def _local_o(src, dest):
+    """Local copy of the published mlt_o - only with config.KEEP_LOCAL_O (default: none; the HLS copy is on stp).
+    A stale local copy of a replaced file is removed."""
+    if not config.KEEP_LOCAL_O:
+        if os.path.exists(dest):
+            os.remove(dest)
+        return
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.copyfile(src, dest + ".part")
+    os.chmod(dest + ".part", 0o644)
+    os.replace(dest + ".part", dest)
+
+
+def fetch_o(path, dest):
+    """The published mlt_o: local copy if there is one, else from stp (same path there), sha1-checked by size."""
+    if os.path.exists(path):
+        shutil.copyfile(path, dest)
+        return dest
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "%s:%s" % (STP, path), dest + ".part"], check=True)
+    rsize = int(subprocess.run(["ssh", "-o", "BatchMode=yes", STP, "stat -c %%s %s" % path],
+                               capture_output=True, text=True, check=True).stdout.strip())
+    if os.path.getsize(dest + ".part") != rsize:
+        raise RuntimeError("copy of %s from stp incomplete" % path)
+    os.replace(dest + ".part", dest)
+    return dest
 
 
 def check_hls(url, n_langs):
@@ -434,9 +457,7 @@ def replace_both(row, dry_run=True):
     if not new_o.get("published") or (new_o.get("properties") or {}).get("url") != p["publish_url"] \
             or any(g.get("published") for g in gone):
         raise RuntimeError("publish state unexpected: new=%s old=%s" % (new_o, [g.get("published") for g in gone]))
-    shutil.copyfile(row["o_staging"], p["o_dest"] + ".part")
-    os.chmod(p["o_dest"] + ".part", 0o644)
-    os.replace(p["o_dest"] + ".part", p["o_dest"])
+    _local_o(row["o_staging"], p["o_dest"])
     # 5. WFDB: the full new record (languages, added_langs, files)
     p["wfdb"]["source"]["converted"]["file_uid"] = new_s["uid"]
     p["wfdb"]["source"]["kmedia"]["file_uid"] = new_o["uid"]

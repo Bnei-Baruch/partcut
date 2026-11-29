@@ -867,7 +867,8 @@ def restore_staging(row):
     """Published part whose staging was cleaned: mlt_o copied back from kmedia, mlt_s linked (never copied/removed)."""
     reg = row["registered"]
     os.makedirs(os.path.dirname(row["o_staging"]), exist_ok=True)
-    shutil.copyfile(reg["mlt_o"]["path"], row["o_staging"])
+    from . import publish
+    publish.fetch_o(reg["mlt_o"]["path"], row["o_staging"])     # local copy or stp
     if not os.path.exists(row["staging"]):
         os.makedirs(os.path.dirname(row["staging"]), exist_ok=True)
         os.symlink(reg["mlt_s"]["path"], row["staging"])
@@ -963,9 +964,9 @@ def cmd_rename_date(args, run):
         old = {"o_name": row["o_name"], "s_path": reg["mlt_s"]["path"], "o_path": reg["mlt_o"]["path"]}
         st = dict(staging=os.path.join(os.path.dirname(row["staging"]), new_s + ".mp4"),
                   o_staging=os.path.join(os.path.dirname(row["o_staging"]), new_o + ".mp4"))
-        for k, src in (("staging", old["s_path"]), ("o_staging", old["o_path"])):
-            os.makedirs(os.path.dirname(st[k]), exist_ok=True)
-            shutil.copyfile(src, st[k])            # real copies: replace-both retags them (new sha1)
+        os.makedirs(os.path.dirname(st["staging"]), exist_ok=True)
+        shutil.copyfile(old["s_path"], st["staging"])          # real copies: replace-both retags them (new sha1)
+        publish.fetch_o(old["o_path"], st["o_staging"])      # local copy or stp
         prev = {k: row[k] for k in ("out_name", "o_name", "staging", "o_staging")}
         row.update(out_name=new_s, o_name=new_o, **st)
         try:
