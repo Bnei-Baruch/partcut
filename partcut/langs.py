@@ -153,17 +153,55 @@ def measure_offset(row, trans, have):
     return None
 
 
+def drop_wrong_tracks(row, trans, have, ref):
+    """A track tagged with a language whose MDB file does not sound in it (2012-08-16 Kharkov congress n0: the
+    "heb" channel carries the Russian original, the other channels are empty) is removed, so that the MDB
+    file of that language is added in its place. Checked at two points with the offset of `ref`."""
+    pdur, bad = row["part_duration"], []
+    for idx, lang in sorted(have.items()):
+        if lang in ("src", ref["lang"]) or lang not in trans or idx == 0:
+            continue
+        try:
+            path = fetch(trans[lang])
+        except requests.HTTPError:
+            continue
+        ok = 0
+        for t0 in (pdur * 0.3, pdur * 0.7):
+            t, pk, _ = audio.locate(path, t0, row["staging"], t0 + ref["offset"] - 3, 20, 26, None, "0:%d" % idx)
+            if t is not None and pk >= config.XCORR_MIN_PEAK and abs((t - t0) - ref["offset"]) <= 0.3:
+                ok += 1
+        if ok == 0:
+            bad.append((idx, lang))
+    if not bad:
+        return have
+    out = row["staging"]
+    tmp = out + ".drop.mp4"
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", out, "-map", "0"]
+    for idx, _ in bad:
+        cmd += ["-map", "-0:%d" % idx]
+    cmd += ["-c", "copy", "-movflags", "+faststart", "-metadata", "comment=" + config.CUT_MARKER, tmp]
+    subprocess.run(cmd, check=True)
+    os.replace(tmp, out)
+    row["dropped_wrong"] = [l for _, l in bad]
+    log.info("  %s: tracks %s do not carry their MDB language - removed, MDB files added instead",
+             row["part_uid"], row["dropped_wrong"])
+    return cut_langs(out)
+
+
 def add_missing(row, part):
     """Mux missing translation tracks into row['staging']; updates sha1/size/duration in row."""
     out = row["staging"]
     have = cut_langs(out)
     trans = unit_translations(part)
-    missing = sorted(set(trans) - set(have.values()) - {"heb", "src"})
     row["added_langs"], row["lang_ref"] = [], None
     row.pop("lang_skipped", None)
+    ref = measure_offset(row, trans, have) if set(trans) & set(have.values()) - {"heb", "src"} else None
+    if ref is not None and row.get("speed", 1.0) == 1.0:
+        have = drop_wrong_tracks(row, trans, have, ref)
+    # Hebrew is added like any translation when the unit has it as one (_t_: the original is another language)
+    missing = sorted(set(trans) - set(have.values()) - {"src"})
     if not missing:
         return
-    ref = measure_offset(row, trans, have)
     if ref is None:
         # no shared translation to align on: fall back to the Hebrew offset, flag for review
         ref = {"lang": "heb", "offset": row.get("head_offset") or row["lead"], "peaks": None}
@@ -247,13 +285,24 @@ def check_added(row, adds, ref):
     from . import amatch
     out = row["staging"]
     have = {l: i for i, l in cut_langs(out).items()}
+    tlen = {(st.get("tags") or {}).get("language"): float(st.get("duration") or 0)
+            for st in json.loads(subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=duration:stream_tags=language",
+                 "-of", "json", out], capture_output=True, text=True, check=True).stdout)["streams"]}
     speed = row.get("speed", 1.0)
     fails = []
     for lang, path, f, d, off, how in adds:
         tempo = speed if (speed != 1.0 and off is None) else 1.0
         o = ref["offset"] if off is None else off
         res = []
-        for t in (min(120.0, d * 0.2), max(0.0, d * 0.8)):
+        # two points inside the span where the file and the cut overlap (2010-09-30 mPq5M5Rc: a 17-min file
+        # starting 184 s before a 11-min part - fixed points fell outside the part)
+        # ... and before the track's own end in the cut (2010-09-30 mPq5M5Rc: the Turkish file's audio stops
+        # at 7:52 of the part although its container runs 17 min)
+        end = min(row["cut_duration"], tlen.get(lang) or row["cut_duration"])
+        lo, hi = max(0.0, -o / tempo), min(d - 20, (end - 25 - o) / tempo)
+        pts = (min(lo + 120.0, lo + (hi - lo) * 0.2), lo + (hi - lo) * 0.8) if hi > lo else ()
+        for t in pts:
             est = o + tempo * t
             if est < 0 or est > row["cut_duration"] - 25:
                 continue

@@ -89,6 +89,6 @@ def sha1(path):
 def hq_name(src_name):
     """heb_o_rav_x_2010-01-01_lesson_bb.mp4 -> mlt_s_rav_x_2010-01-01_lesson_bb"""
     base = os.path.splitext(os.path.basename(src_name))[0]
-    base = re.sub(r"_hd$", "", base)
+    base = re.sub(r"_(hd|\d+k)$", "", base)          # _hd, _96k (audio-only source)
     base = "mlt_" + base.split("_", 1)[1] if "_" in base else "mlt_" + base
     return base.replace("_o_", "_s_", 1) if base.startswith("mlt_o_") else base

@@ -6,6 +6,7 @@
   step 2:  python -m partcut.cli register --report reports/<run>.json [--uids a,b]
 """
 import argparse
+import numpy as np
 import datetime
 import csv
 import glob
@@ -85,7 +86,10 @@ def save_state(state):
 
 def full_lessons(date, state=None):
     y, m, d = date.split("-")
-    ours = {r.get("out_name") for r in (state or {}).values()} | {r.get("o_name") for r in (state or {}).values()}
+    # our published cuts (copied into SOURCES); an unpublished part's name may equal its recording's when the
+    # part is the whole recording (2010-11-18 jbYpfinx = mlt_s_rav_2010-11-18_lesson_parashat-ashavua_veishlah)
+    pub = [r for r in (state or {}).values() if r.get("registered")]
+    ours = {r.get("out_name") for r in pub} | {r.get("o_name") for r in pub}
     out = []
     for p in sorted(glob.glob(os.path.join(config.SOURCES, y, m, d, "*_s_*.mp4"))):   # mlt_s_, heb_s_, ...
         if os.path.basename(p)[:-4] in ours:
@@ -146,7 +150,7 @@ def locate_part(row, part, fulls):
     # the first file is usually enough; if it does not match, try the part's other Hebrew media of another
     # format (seen 2010-08-20: the 96k mp3 is a re-encode at another speed whose waveform barely correlates,
     # while the mp4 of the same part matches 0.99)
-    tried, m = set(), None
+    tried, m, first_ok = set(), None, None
     for media in media_list:
         ext = os.path.splitext(media["name"])[1].lower()
         if ext in tried or len(tried) >= 3:
@@ -158,16 +162,22 @@ def locate_part(row, part, fulls):
             log.info("  %s: %s not downloadable (%s) - next file", part["uid"], media["name"], e)
             tried.discard(ext)
             continue
+        first_ok = first_ok or media
         m = amatch.locate(mpath, pdur, cands)
         if not m:
             m = amatch.locate_speed(mpath, pdur, cands)      # old MDB files that run slightly slow/fast
+        if not m:
+            m = amatch.locate_speed_edited(mpath, pdur, cands)   # ... and were edited (cut-outs) as well
         if m:
             if media is not media_list[0]:
                 log.info("  %s: matched with %s (preferred file %s did not match)", part["uid"], media["name"],
                          media_list[0]["name"])
             break
+    if not m and first_ok is None:            # no file of the part can be downloaded (2010-11-16 qIyQhtOo: 400)
+        row.update(status="no_media", reason="no MDB file of the part is downloadable")
+        return
     if not m:
-        mpath, pdur = use(media_list[0])       # report with the preferred file
+        mpath, pdur = use(first_ok)            # report with the preferred downloadable file
     if not m:
         row.update(status="no_match", reason="no full lesson on this date contains the part audio",
                    t0_head=amatch.anchors(mpath, pdur)[0])
@@ -200,6 +210,8 @@ def locate_part(row, part, fulls):
             warnings.append("MDB part ends %.1fs after the recording - cut at the recording end" % (end - f.duration))
         else:
             reasons.append("range outside full lesson (ends %.1fs after the recording)" % (end - f.duration))
+    if sources.other_feed(f.path):
+        warnings.append("camera sound: the MDB part audio is another recorder's (matched/verified by envelope)")
     row.update(status="review" if reasons else "ok", reason="; ".join(reasons), warnings=warnings)
     row["start"] = round(start, 3) if start >= -config.PREROLL_MAX else round(max(0.0, start), 3)
     row["end"] = round(min(f.duration, end), 3)
@@ -219,7 +231,7 @@ def check_sequence(rows):
         prev = None
         for r in rs:
             if prev is not None:
-                if prev["end"] - r["start"] > config.ORDER_TOLERANCE:
+                if prev["end"] - r["start"] > config.ORDER_TOLERANCE and not mdb.fine_overlap(prev, r):
                     for x in (prev, r):
                         x["status"] = "review"
                         x["reason"] = (x.get("reason", "") + "; overlaps %s" % (r if x is prev else prev)["part_uid"]).strip("; ")
@@ -259,6 +271,36 @@ def save_queue(q):
     os.replace(QUEUE + ".tmp", QUEUE)
 
 
+_QUEUE_LOCK = threading.Lock()      # the background conversion and the date scan both write the queue
+
+
+def queue_add(path, part_uid, date):
+    """Queue `path` for conversion for `part_uid` (MDB date `date`): read-modify-write under the lock."""
+    with _QUEUE_LOCK:
+        q = load_queue()
+        rec = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(path))
+        e = q.setdefault(path, {"date": rec.group(0) if rec else date, "parts": [], "status": "pending"})
+        if part_uid not in e["parts"]:
+            e["parts"].append(part_uid)
+        e.setdefault("dates", [])
+        if date not in e["dates"]:          # MDB date(s) of the parts: re-processed after the conversion
+            e["dates"].append(date)
+        save_queue(q)
+
+
+def queue_set(path, **fields):
+    with _QUEUE_LOCK:
+        q = load_queue()
+        q.setdefault(path, {}).update(fields)
+        save_queue(q)
+
+
+def pending_for(date):
+    """Queued, not yet converted originals the parts of `date` wait for."""
+    return [p for p, e in load_queue().items() if e.get("status") == "pending"
+            and (e.get("date") == date or date in e.get("dates", []))]
+
+
 def search_sources(date, rows, parts_by_uid):
     """Unmatched parts: find which unconverted ShiurBoker/Special original contains them."""
     lost = [r for r in rows if r.get("status") in ("no_match", "no_full")]
@@ -269,7 +311,6 @@ def search_sources(date, rows, parts_by_uid):
     log.info("%d unmatched part(s); %d unconverted original(s) on the date, %d within +-%d days", len(lost),
              len(todo), len(near), NEAR_DAYS)
     todo = todo + near
-    q = load_queue()
     for r in lost:
         if not todo:
             r.update(status="no_source", reason="no unconverted original in ShiurBoker/Special within +-%d days" % NEAR_DAYS)
@@ -293,17 +334,10 @@ def search_sources(date, rows, parts_by_uid):
             path, t, peak = hit
             r.update(status="needs_convert", original=path, original_peak=peak,
                      reason="part found in unconverted %s at %s (peak %.2f)" % (os.path.basename(path), hms(t), peak))
-            rec = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(path))
-            e = q.setdefault(path, {"date": rec.group(0) if rec else date, "parts": [], "status": "pending"})
-            if r["part_uid"] not in e["parts"]:
-                e["parts"].append(r["part_uid"])
-            e.setdefault("dates", [])
-            if date not in e["dates"]:          # MDB date(s) of the parts: re-processed after the conversion
-                e["dates"].append(date)
+            queue_add(path, r["part_uid"], date)
         else:
             r.update(status="no_source", reason="not found in any unconverted ShiurBoker/Special original")
         log.info("  %s -> %s %s", r["part_uid"], r["status"], r.get("reason", ""))
-    save_queue(q)
     # report-only: parts still not found -> look in Rawmaterial / LT recordings of the same date
     for r in rows:
         if r.get("status") not in ("no_source", "no_match") or not r.get("media_path"):
@@ -327,8 +361,18 @@ def search_sources(date, rows, parts_by_uid):
 
 
 def batch_busy():
-    out = subprocess.run(["pgrep", "-f", r"(batch|mpg|mp4|16mpg|man_mp4)\.sh"], capture_output=True, text=True).stdout
-    return bool(out.strip())
+    # a process running one of the scripts (argv[0] or [1] is the script), not a shell whose command text names it
+    pat = re.compile(r"^(batch|mpg|mpg_ori|mp4|16mpg|man_mp4)\.sh$")
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            argv = open("/proc/%s/cmdline" % d, "rb").read().decode(errors="replace").split("\0")[:2]
+        except OSError:
+            continue
+        if any(pat.match(os.path.basename(a)) for a in argv):
+            return True
+    return False
 
 
 def cmd_convert(args, run):
@@ -341,29 +385,89 @@ def cmd_convert(args, run):
     state = load_state()
     for path in pending:
         e = q[path]
-        existing = sources.is_converted(path)
-        if existing:
-            log.info("%s already converted (%s), skipping conversion", path, existing)
-        else:
-            while batch_busy():
-                log.info("batch.sh/mpg.sh/mp4.sh running, waiting before converting %s", os.path.basename(path))
-                time.sleep(600)
-            script = "./mpg.sh" if path.lower().endswith(".mpg") else "./mp4.sh"
-            log.info("converting %s with %s", path, script)
-            e.update(status="converting", started=time.strftime("%Y-%m-%d %H:%M:%S"))
-            save_queue(q)
-            rc = subprocess.run([script, path], cwd="/opt/filer").returncode
-            existing = sources.is_converted(path)
-            if rc != 0 or not existing or not os.path.exists(existing):
-                e.update(status="failed", rc=rc)
-                save_queue(q)
-                log.error("conversion of %s failed (rc=%s, output=%s)", path, rc, existing)
-                continue
-        e.update(status="converted", output=existing, finished=time.strftime("%Y-%m-%d %H:%M:%S"))
-        save_queue(q)
+        if not convert_one(path):
+            continue
         for pd in [e["date"]] + [x for x in e.get("dates", []) if x != e["date"]]:   # recording date + part dates
             rows, timelines = process_date(pd, state)
         write_report("%s_%s" % (run, e["date"]), [e["date"]], rows, timelines)
+
+
+_SECRET_RX = [(re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1<masked>"),
+              (re.compile(r"\b((?:TKN|TOKEN|token|access_token|refresh_token|password|PASS|client_secret)"
+                          r"[\"']?\s*[=:]\s*[\"']?)[^\s\"',}]+"), r"\1<masked>"),
+              (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), "<masked-jwt>")]
+
+
+def mask_secrets(s):
+    for rx, rep in _SECRET_RX:
+        s = rx.sub(rep, s)
+    return s
+
+
+def convert_one(path, own=False):
+    """Convert one queued original with the existing /opt/filer script (mpg.sh / mp4.sh / mpg_ori.sh), unchanged.
+    `own`: called by the run's background converter - a conversion it started itself is not "another batch".
+    -> True when the converted file exists."""
+    existing = sources.is_converted(path)
+    if existing:
+        log.info("%s already converted (%s), skipping conversion", path, existing)
+    else:
+        while batch_busy():
+            log.info("batch.sh/mpg.sh/mp4.sh running, waiting before converting %s", os.path.basename(path))
+            time.sleep(600)
+        script = "./mpg.sh" if path.lower().endswith(".mpg") else "./mp4.sh"
+        env = None
+        ori = sources.original_language(path)
+        if ori != "heb":                  # original not in Hebrew: a0 = that language (mpg_ori.sh, not in the repo)
+            script = "./mpg_ori.sh"
+            env = dict(os.environ, ORI_LANG=ori, ORI_ISO={"rus": "ru", "eng": "en", "spa": "es"}.get(ori, ori[:2]))
+        log.info("converting %s with %s%s%s", path, script, "" if ori == "heb" else " (original language %s)" % ori,
+                 " (in the background)" if own else "")
+        queue_set(path, status="converting", started=time.strftime("%Y-%m-%d %H:%M:%S"))
+        from . import vmaster
+        src = vmaster.master_path(path) if os.path.exists(vmaster.master_path(path)) else path
+        if src != path:
+            log.info("converting the video master %s (better picture, same audio)", src)
+        # the scripts run with `set -x`: their trace shows the curl lines with the bearer token - mask it
+        # before anything is written; in the background the output goes to its own log, not the run's log
+        os.makedirs(os.path.join(config.REPORTS, "convert"), exist_ok=True)
+        clog = os.path.join(config.REPORTS, "convert", os.path.basename(path) + ".log")
+        with open(clog, "w") if own else open(os.devnull, "w") as fh:
+            out = fh if own else sys.stdout
+            p = subprocess.Popen([script, src], cwd="/opt/filer", env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, errors="replace")
+            for line in p.stdout:
+                out.write(mask_secrets(line))
+                out.flush()
+            rc = p.wait()
+        existing = sources.is_converted(path)
+        if rc != 0 or not existing or not os.path.exists(existing):
+            queue_set(path, status="failed", rc=rc)
+            log.error("conversion of %s failed (rc=%s, output=%s)", path, rc, existing)
+            return False
+        log.info("converted %s -> %s", os.path.basename(path), os.path.basename(existing))
+    queue_set(path, status="converted", output=existing, finished=time.strftime("%Y-%m-%d %H:%M:%S"))
+    return True
+
+
+class Converter:
+    """One conversion at a time in a background thread (the script is a subprocess; this thread only waits),
+    so that the next date converts while the current one is cut, verified and encoded."""
+    def __init__(self):
+        self.thread, self.paths = None, []
+
+    def start(self, paths):
+        self.wait()
+        self.paths = list(paths)
+        if self.paths:
+            self.thread = threading.Thread(target=lambda: [convert_one(p, own=True) for p in self.paths],
+                                           name="convert", daemon=True)
+            self.thread.start()
+
+    def wait(self):
+        if self.thread:
+            self.thread.join()
+        self.thread, self.paths = None, []
 
 
 # ------------------------------------------------------------------ verify
@@ -385,6 +489,7 @@ def verify(row):
                                        None, ostream)
         res[side + "_offset"] = None if t is None else round(t - t0, 3)
         res[side + "_peak"] = round(peak, 3)
+        res[side + "_method"] = method
     # Edges: the first/last seconds of the part, often a song or music with no speech.
     # Compared by waveform (works for music too). Near-silent windows can't be correlated.
     L = min(config.EDGE_CHECK_SEC, pdur / 2)
@@ -397,18 +502,59 @@ def verify(row):
         t, peak, method = audio.locate(mpath, t0, out, t0 + lead + sh - 3, L, L + 6, None, ostream)
         res[side + "_offset"] = None if t is None else round(t - t0, 3)
         res[side + "_peak"] = round(peak, 3)
+        res[side + "_method"] = method
     res["dur_diff"] = round(row["cut_duration"] - (pdur + lead), 3)
+    feed = sources.other_feed(row.get("full"))
+
+    def low(side):     # waveform peak, or (other-feed recording) envelope peak
+        if feed and res.get(side + "_method") == "env":
+            # edges (applause, music: hall mic vs mixer differ most there): a lower envelope peak is enough
+            # when the edge sits on the exact offset (+-0.1 s) - seen 2011-01-28 e8nZ7HeT end 0.739 at 0.87/0.88
+            if side.endswith("_edge") and res[side + "_offset"] is not None and \
+                    abs(res[side + "_offset"] - lead) <= 0.1:
+                return res[side + "_peak"] < 0.6
+            return res[side + "_peak"] < amatch.ENV_MIN_PEAK
+        return res[side + "_peak"] < config.XCORR_MIN_PEAK
     fails = []
     for side in ("head", "tail"):
         o = res[side + "_offset"]
-        if o is None or abs(o - lead) > 0.5 or res[side + "_peak"] < config.XCORR_MIN_PEAK:
+        if o is None or abs(o - lead) > 0.5 or low(side):
             fails.append("%s audio offset %s (peak %s)" % (side, o, res[side + "_peak"]))
     for side in ("start_edge", "end_edge"):
         o = res[side + "_offset"]
         if o == "silent":
             continue
-        if o is None or abs(o - lead) > 0.5 or res[side + "_peak"] < config.XCORR_MIN_PEAK:
+        if o is None or abs(o - lead) > 0.5 or low(side):
             fails.append("%s audio offset %s (peak %s)" % (side, o, res[side + "_peak"]))
+    if feed and "start_edge" in " ".join(fails):
+        # the camera's sound may start some seconds after the part (2011-01-28 KnCT3ygH: digital silence for 12 s
+        # where the MDB part, another recorder, has sound): check the start edge at the camera's first sound
+        a = audio.pcm(out, max(0.0, trim + lead), 30.0, 8000, ostream)
+        k = next((i for i in range(30) if len(a) >= (i + 1) * 8000 and
+                  float(np.sqrt((a[i * 8000:(i + 1) * 8000] ** 2).mean())) > 10 ** (-60 / 20)), None)
+        if k:
+            t0 = trim + 0.5 + k
+            t, peak, method = audio.locate(mpath, t0, out, t0 + lead - 3, L, L + 6, None, ostream)
+            if t is not None and abs(t - t0 - lead) <= 0.1 and peak >= amatch.ENV_MIN_PEAK:
+                fails = [f for f in fails if not f.startswith("start_edge")]
+                res["start_edge_offset"], res["start_edge_peak"] = round(t - t0, 3), round(peak, 3)
+                res["camera_sound_late"] = k
+                row["warnings"] = [w for w in row.get("warnings") or [] if not w.startswith("camera sound starts")] + \
+                    ["camera sound starts %d s into the part (the MDB part's recorder has sound there)" % k]
+    if feed:
+        # the sound is another feed than the part's: the whole timeline is checked too - 9 points through the
+        # part, the envelope must sit at the same offset (+-0.1 s) at >= 6 of them (some stretches - hall
+        # questions, music - are not on the camera sound)
+        pts = []
+        for k in range(1, 10):
+            t0 = trim + (pdur - trim - config.XCORR_LEN) * k / 10.0
+            t, peak, method = audio.locate(mpath, t0, out, t0 + lead - 3, config.XCORR_LEN, config.XCORR_LEN + 6,
+                                           None, ostream)
+            pts.append(t is not None and abs(t - t0 - lead) <= 0.1 and
+                       peak >= (config.XCORR_MIN_PEAK if method == "wave" else amatch.ENV_MIN_PEAK))
+        res["feed_points"] = "%d/9" % sum(pts)
+        if sum(pts) < 6:
+            fails.append("other-feed sound: only %d/9 points on the offset" % sum(pts))
     if abs(res["dur_diff"]) > config.VERIFY_MAX_DUR_DIFF:
         fails.append("duration diff %.2fs" % res["dur_diff"])
     res["verify_fail"] = "; ".join(fails)
@@ -456,7 +602,49 @@ def refresh_state(state):
             snap[uid] = _dump(d)
 
 
-def process_date(date, state):
+OWN_FIRST_PEAK = 0.8        # what search_sources accepts too (find_part); 96k mp3 re-encodes score 0.85-0.88
+                            # (2011-01-03 Na42voU2 / IZF02ID0); the converted lesson is matched + verified after
+
+
+def own_original_first(row, part, date, own_todo):
+    """Before the slow search in the converted lessons of +-NEAR_DAYS days: is the part in an unconverted original
+    of its own date? (2010-12: every part of every date that needed a conversion was there, peak 1.00, while the
+    nearby-day search took 12-18 min per date.) A sure hit -> needs_convert + queued. -> True on a hit.
+    `own_todo` is a list shared over the date's parts: [] = not looked up yet, [None] = none on the date."""
+    if not own_todo:
+        own_todo.extend(sources.originals(date)[0] or [None])
+    todo = [p for p in own_todo if p]
+    if not todo:
+        return False
+    try:
+        if not row.get("media_path"):
+            media = mdb.pick_media(part)
+            if not media:
+                return False                 # search_sources marks it no_media, as before
+            ext = os.path.splitext(media["name"])[1].lower()
+            os.makedirs(os.path.join(config.CACHE, "parts"), exist_ok=True)
+            row["media_path"] = mdb.download(media["uid"], os.path.join(config.CACHE, "parts", media["uid"] + ext))
+            row["media_name"] = media["name"]
+        hit = sources.find_part(row["media_path"], row.get("t0_head", 5.0), todo)
+    except Exception as e:
+        log.warning("  %s: own-original check failed (%s) - searching as before", part["uid"], str(e)[:200])
+        return False
+    if not hit or hit[2] < OWN_FIRST_PEAK:
+        return False
+    path, t, peak = hit
+    for k in ("full", "full_name", "full_duration", "start", "end", "delta_head", "delta_tail",
+              "xcorr_head", "xcorr_tail", "drift", "match", "speed", "warnings"):
+        row.pop(k, None)
+    row.update(status="needs_convert", original=path, original_peak=peak,
+               reason="part found in unconverted %s at %s (peak %.2f)" % (os.path.basename(path), hms(t), peak))
+    queue_add(path, row["part_uid"], date)
+    log.info("  %s -> needs_convert (own date first) %s", row["part_uid"], row["reason"])
+    return True
+
+
+def process_date(date, state, build=True):
+    """Match (and queue missing conversions) for the parts of `date`; with build=False stop there (the run scans
+    the next date this way while the current date's lesson converts in the background)."""
     refresh_state(state)
     log.info("=== %s", date)
     y, m, d = date.split("-")
@@ -464,7 +652,9 @@ def process_date(date, state):
     fulls = [Full(p) for p in full_lessons(date, state)]
     log.info("%d full lesson(s): %s; %d part unit(s)", len(fulls), [f.name for f in fulls], len(parts))
     rows, used = [], set()
+    secure = {p["uid"] for p in parts if p.get("secure")}    # marked sensitive: hold no span of a recording
     near_fulls = None
+    own_todo = []           # filled on first need: the date's own unconverted originals
     for part in parts:
         row = {"date": date, "part_id": part["id"], "part_uid": part["uid"], "title": part["title"],
                "collection": part["collection"], "position": part["position"], "verified": False}
@@ -474,6 +664,14 @@ def process_date(date, state):
             row["censored"] = True
         if prev and prev.get("follow_full"):    # the full was censored, the old part not: cut by the full
             row["follow_full"] = True
+        if prev and prev.get("stitch"):         # content the recording lacks: stitched in from the MDB files
+            row["stitch"] = True
+        if prev and prev.get("auto_edit"):      # marked by auto_edits(), not by the user
+            row["auto_edit"] = prev["auto_edit"]
+            row["auto_edit_version"] = prev.get("auto_edit_version")
+        for k in ("edit_head", "edit_speed"):   # from the whole-part map (auto_edits): start, speed
+            if prev and prev.get(k) is not None:
+                row[k] = prev[k]
         if prev and prev.get("recut") and prev.get("start") is not None and prev.get("full"):
             # re-cut with the existing match (in/out unchanged); keep registration info
             keep = {k: v for k, v in prev.items() if k in RECUT_KEEP}
@@ -489,9 +687,29 @@ def process_date(date, state):
             row.update(prev)
             used.add(prev.get("out_name"))
             continue
+        def _full_replaced(p):
+            # the full's mtime when this cut was made (full_mtime), else the time the cut was checked
+            # (the staging file's own mtime changes when register remuxes it)
+            mt = os.path.getmtime(p["full"])
+            if p.get("full_mtime") is not None:
+                return abs(mt - p["full_mtime"]) > 1
+            try:
+                return mt > datetime.datetime.strptime(p.get("last_checked") or "", "%Y-%m-%d %H:%M:%S").timestamp()
+            except ValueError:
+                return False
+        if prev and not prev.get("registered") and prev.get("full") and os.path.exists(prev.get("staging", "")) \
+                and os.path.exists(prev["full"]) and _full_replaced(prev):
+            # the full lesson file was replaced after this cut (2012-08-16 n0, new picture): match and cut afresh
+            log.info("part %s: %s is newer than its cut - cutting again", part["uid"], os.path.basename(prev["full"]))
+            for k in ("staging", "o_staging"):
+                if prev.get(k) and os.path.exists(prev[k]):
+                    os.remove(prev[k])
+            prev = None
         if prev and prev.get("verified") and os.path.exists(prev.get("staging", "")):
             row.update(prev)
             row["status"] = prev.get("status", "ok")
+            if row.get("full_mtime") is None and os.path.exists(row.get("full") or ""):
+                row["full_mtime"] = os.path.getmtime(row["full"])
             used.add(prev["out_name"])
             if "end_edge_offset" not in prev:
                 res, ok = verify(row)
@@ -504,6 +722,8 @@ def process_date(date, state):
                          res["end_edge_offset"], res["end_edge_peak"], res["verify_fail"])
             else:
                 log.info("part %s already cut+verified -> %s", part["uid"], prev["staging"])
+            if not build:
+                continue
             try:
                 if "added_langs" not in row:
                     langs.add_missing(row, part)
@@ -518,16 +738,32 @@ def process_date(date, state):
         if prev and prev.get("status") == "no_recording":      # confirmed by the user: no recording exists
             row.update(prev)
             continue
+        if mdb.is_nonlesson(part):
+            row.update(status="skip_nonlesson", reason="not a lesson (promo/clip/report/story) - out of scope")
+            continue
         if mdb.is_norav(part):
             row.update(status="skip_norav", reason="part without the Rav - out of scope")
+            continue
+        if part.get("secure"):
+            # user 2026-12-10: duplicate iWwJRpLR marked sensitive -> "make only the other one"
+            row.update(status="skip_secure", reason="marked sensitive (secure) in MDB - not published")
             continue
         if mdb.has_hq_file(part):
             row.update(status="skip_has_hq")
             continue
+        if prev and prev.get("status") == "needs_convert" and prev.get("original") \
+                and (prev.get("original_peak") or 0) >= 0.9 and not sources.is_converted(prev["original"]):
+            # already found in an original that is still waiting for its conversion: the converted recordings
+            # cannot hold it (2012-08-17: 12 parts x 5 min of speed/edit searches after every conversion)
+            row.update({k: prev[k] for k in ("status", "reason", "original", "original_peak", "media_path",
+                                             "media_name", "media_uid", "part_duration", "t0_head") if k in prev})
+            continue
         try:
             if fulls:
                 locate_part(row, part, fulls)
-            if not fulls or row.get("status") == "no_match":
+            if (not fulls or row.get("status") == "no_match") and own_original_first(row, part, date, own_todo):
+                pass        # found in the date's own unconverted original: queued, no nearby-day search needed
+            elif not fulls or row.get("status") == "no_match":
                 # Shabbat/holiday lessons: kabbalahmedia may date them on another day than the recording
                 if near_fulls is None:
                     near_fulls = [Full(p) for nd in near_dates(date) for p in full_lessons(nd, state)]
@@ -541,14 +777,21 @@ def process_date(date, state):
                         pt = (row.get("xcorr_tail") or [0])[0] or 0
                         taken = [r2 for r2 in state.values() if r2.get("full") == row["full"] and
                                  r2.get("part_uid") != row["part_uid"] and r2.get("start") is not None and
-                                 r2["start"] < row["end"] - 5 and row["start"] < r2["end"] - 5]
+                                 r2.get("part_uid") not in secure and r2.get("status") != "skip_secure" and
+                                 r2["start"] < row["end"] - 5 and row["start"] < r2["end"] - 5 and
+                                 not mdb.fine_overlap(row, r2)]     # a duplicate is fine
                         # an end lying at the very edge of the recording (part starts/ends a few s outside
                         # it, as seen 2010-08-14) has no real peak: the other end must then be certain
                         edge_h = -config.PREROLL_MAX <= row["start"] <= 0.5
                         edge_t = row["end"] >= row["full_duration"] - 0.5
                         weak = [x for x, e in ((ph, edge_h), (pt, edge_t)) if x < NEAR_MIN_PEAK and not e]
-                        if (weak or max(ph, pt) < NEAR_EDGE_PEAK or min(ph, pt) < NEAR_MIN_PEAK and edge_h and edge_t
-                                or taken):
+                        # one end certain and the span free: an edited part (cut-out at the other end) - the
+                        # verification / auto_edits() decide on it (2010-09-25 9yYrT99q: peaks 0.00/1.00)
+                        one_sure = max(ph, pt) >= 0.98 and not taken
+                        if sources.other_feed(row["full"]):     # envelope peaks (Berlin): both ends found
+                            one_sure = min(ph, pt) >= amatch.ENV_MIN_PEAK and not taken
+                        if (not one_sure and (weak or max(ph, pt) < NEAR_EDGE_PEAK
+                                              or min(ph, pt) < NEAR_MIN_PEAK and edge_h and edge_t) or taken):
                             log.info("  %s: nearby-day candidate in %s rejected (peaks %.2f/%.2f%s)", part["uid"],
                                      row["full_name"], ph, pt,
                                      "; overlaps %s" % [t["part_uid"] for t in taken] if taken else "")
@@ -589,7 +832,7 @@ def process_date(date, state):
         r["last_checked"] = now
         old = state.get(r["part_uid"]) or {}
         if r.get("status") in ("no_source", "no_match", "no_media", "no_full", "needs_convert", "no_speech",
-                               "found_in_other") \
+                               "found_in_other", "skip_secure") \
                 and not old.get("verified") and not old.get("registered"):
             if r.get("status") != "needs_convert" and r.get("media_path"):
                 r.setdefault("part_duration", round(audio.duration(r["media_path"]), 3))
@@ -602,15 +845,19 @@ def process_date(date, state):
     for r in rows:
         prev = state.get(r["part_uid"]) or {}
         if r.get("status") in ("ok", "review") and not r.get("verified") and prev.get("status") == "review" \
-                and not r.get("censored") and not r.get("follow_full") \
+                and not r.get("censored") and not r.get("follow_full") and not r.get("stitch") \
                 and prev.get("full") == r.get("full") and prev.get("start") is not None and r.get("start") is not None \
                 and abs(prev["start"] - r["start"]) < 0.05 and abs(prev["end"] - r["end"]) < 0.05 \
                 and (prev.get("pipeline") or {}).get("version") == config.PIPELINE_VERSION \
-                and os.path.exists(prev.get("staging") or ""):
+                and os.path.exists(prev.get("staging") or "") \
+                and not ("overlaps " in (prev.get("reason") or "") and "overlaps " not in (r.get("reason") or "")):
+            # (an overlap that is gone - e.g. the other part was marked secure - is judged afresh)
             r.update(prev)
             r["review_kept"] = True
             log.info("  %s: still in review (same match, same pipeline version) - not rebuilt", r["part_uid"])
     todo = [r for r in rows if r.get("status") in ("ok", "review") and not r.get("verified") and not r.get("review_kept")]
+    if not build:
+        return rows, timelines
 
     def work(row):
         try:
@@ -631,6 +878,39 @@ def finish_part(row, part, y, m, d):
     y, m, d = mdb.real_date(row).split("-")       # date-shifted parts are staged under the recording's date
     out = os.path.join(config.STAGING, y, m, d, row["out_name"] + ".mp4")
     splice_fails = []
+    if row.get("edit_head") is not None and (row.get("censored") or row.get("stitch")):
+        row["delta_head"] = row["edit_head"]      # part time 0 on the recording, from the whole-part map
+        if row.get("edit_speed"):
+            row["speed"] = row["edit_speed"]
+    if row.get("censored") and not row.get("stitch"):
+        # a censored part that also reaches outside the recording: stitch path (cut-outs + MDB edge)
+        from . import splice
+        try:
+            splice.segments(row, splice.splices(row))
+        except splice.NeedsStitch as e:
+            log.info("  %s: censored part %s - stitched (cut-outs kept, the edge from the MDB file)", row["part_uid"], e)
+            row.pop("censored", None)
+            row["stitch"] = True
+            if row.get("auto_edit") == "censored":
+                row["auto_edit"] = "stitch"
+    if sources.other_feed(row.get("full")) and not row.get("stitch") and not row.get("censored"):
+        from . import feed
+        if feed.needs_stitch(row):            # camera recording lacks the part's head/tail: from MDB (user 2026-12-11)
+            row["stitch"] = True
+    if row.get("stitch"):
+        from . import patch
+        if sources.other_feed(row.get("full")):   # the picture from the original-language mp4 (the part's audio's timeline)
+            row["mdb_video"], row["mdb_video_name"] = patch.heb_video(row["part_uid"], "ru")
+        else:
+            row["mdb_video"], row["mdb_video_name"] = patch.heb_video(row["part_uid"])
+        try:
+            segs = patch.plan(row)
+        except patch.NothingMissing:              # only cut-outs after all: cut like a censored part
+            log.info("  %s: nothing missing from the recording - cut-outs only, cut as censored", row["part_uid"])
+            row.pop("stitch", None)
+            row["censored"] = True
+            if row.get("auto_edit") == "stitch":
+                row["auto_edit"] = "censored"
     if row.get("censored"):
         # user-confirmed censorship: the part = the recording minus the spans cut out of it (exactly as published)
         from . import splice
@@ -642,11 +922,23 @@ def finish_part(row, part, y, m, d):
         row["warnings"] = [w for w in row.get("warnings") or [] if "not_continuous" not in w] + \
             ["censored part: %d cut-out(s) %s s removed, spliced like the published part"
              % (len(spl), [s["removed"] for s in spl])]
+    elif row.get("stitch"):
+        # user (2026-11-30): spans the recording lacks are taken from the MDB part's own files (low quality)
+        from . import patch
+        k = patch.cut_mixed(row, part, segs, out)
+        added = sum(s["b"] - s["a"] for s in segs if s["src"] == "mdb") / 25.0
+        row.update(segments=segs, status="ok", reason="", start=round(k, 3))
+        row["warnings"] = [w for w in row.get("warnings") or [] if not w.startswith("only ")] + \
+            ["stitched: %.1f s the recording lacks taken from MDB %s (%s)"
+             % (added, row["mdb_video_name"], ", ".join(patch.describe(segs)))]
     else:
         k = cut.cut(row["full"], row["start"], row["end"], out)
     row.update(staging=out, cut_start=round(k, 3), lead=round(row["start"] - k, 3),
                cut_duration=round(audio.duration(out), 3), size=os.path.getsize(out), sha1=cut.sha1(out))
-    if row.get("censored"):
+    if sources.other_feed(row.get("full")):
+        from . import feed
+        feed.fill_silent(row, part)           # camera silent, MDB has sound: original language from MDB there
+    if row.get("censored") or row.get("stitch"):
         from . import splice
         splice_fails = splice.check(row)
     res, ok = verify(row)
@@ -739,6 +1031,14 @@ def dates_for(args):
                 m = re.search(r"(%d-\d{2}-\d{2})" % args.year, os.path.basename(p))
                 if m:
                     dates.add(m.group(1))
+        # and every date with lesson parts in MDB, recording or not (parts dated off their recording's day)
+        m = getattr(args, "month", None)
+        if m:
+            import calendar
+            dates |= mdb.part_dates("%d-%02d-01" % (args.year, m),
+                                    "%d-%02d-%02d" % (args.year, m, calendar.monthrange(args.year, m)[1]))
+        else:
+            dates |= mdb.part_dates("%d-01-01" % args.year, "%d-12-31" % args.year)
         dates = sorted(dates)
         if getattr(args, "month", None):
             dates = [x for x in dates if x[5:7] == "%02d" % args.month]
@@ -790,13 +1090,36 @@ def cmd_run(args, run):
     state = load_state()
     log.info("run over %d date(s): %s .. %s", len(dates), dates[0] if dates else "-", dates[-1] if dates else "-")
     all_rows, timelines = [], {}
-    for date in dates:
-        rows, t = process_date(date, state)
+    anomaly = None
+    conv = Converter()
+    on_date_done = getattr(args, "on_date_done", None)
+
+    def scan(d):
+        """match-only pass, only where the date has an unconverted original of its own (nothing to convert
+        otherwise - and a date-shifted part waiting for another day's original still gets it below)"""
+        if sources.originals(d)[0]:
+            process_date(d, state, build=False)
+        return pending_for(d)
+
+    if args.convert and dates:
+        conv.start(scan(dates[0]))
+    for i, date in enumerate(dates):
         if args.convert:
-            q = load_queue()
-            if any(e["status"] == "pending" and (e["date"] == date or date in e.get("dates", [])) for e in q.values()):
-                cmd_convert(argparse.Namespace(dates=date), run)
-                rows, t = process_date(date, state)
+            nxt = dates[i + 1] if i + 1 < len(dates) else None
+            nxt_todo = scan(nxt) if nxt else []      # while `date`'s lesson converts in the background
+            conv.wait()
+            for p in pending_for(date):              # queued meanwhile (e.g. a part of the next date found here)
+                convert_one(p)
+            conv.start([p for p in nxt_todo if p in pending_for(nxt)])   # converts while `date` is built
+        rows, t = process_date(date, state)
+        if args.convert and pending_for(date):       # found only now (e.g. in another day's original)
+            conv.wait()
+            for p in pending_for(date):
+                convert_one(p)
+            rows, t = process_date(date, state)
+        # after the conversions: parts found in a just-converted lesson need it too (2012-08: none was tried)
+        if auto_edits(rows, state):                   # edited published parts: cut/stitch like them, once
+            rows, t = process_date(date, state)
         all_rows += rows
         timelines.update(t)
         matched = [r for r in rows if r.get("full") and r.get("status") in ("ok", "review", "error")]
@@ -806,11 +1129,74 @@ def cmd_run(args, run):
                       date, len(bad), len(matched))
             for r in bad:
                 log.error("   %s %s", r["part_uid"], (r.get("verify_fail") or r.get("reason") or "")[:200])
+            anomaly = date
             break
+        if on_date_done:
+            on_date_done(date)
+    conv.wait()
+    if getattr(args, "on_finish", None):
+        args.on_finish()                 # background registrations done before the rows are touched again
+    refresh_state(state)                 # take what they wrote (registered, HLS check, staging cleanup)
     write_report(run, dates, all_rows, timelines)
     lm = lessons.build(state, set(dates))
     save_state(state)
     lessons.write(lm, os.path.join(config.REPORTS, "lesson_map_%s" % run))
+    return anomaly
+
+
+def auto_edits(rows, state):
+    """Parts whose start matches but whose end does not, because the published part was edited in MDB
+    (user decisions 2026-11-30, now a rule): drift > 0 -> cut-outs, cut like the published part (censored);
+    drift < 0 -> the published part has content the recording lacks, stitched from the MDB file. Tried once
+    per part; the splice/sync checks decide whether the result is published. -> True if any part was marked."""
+    marked = dirty = False
+    for r in rows:
+        u = r.get("part_uid")
+        row = state.get(u)
+        # a failed attempt ("none") is retried once per pipeline version (new map code may succeed)
+        tried = row and (row.get("auto_edit") if row.get("auto_edit") != "none" \
+            or row.get("auto_edit_version") == config.PIPELINE_VERSION else None)
+        if not row or row.get("verified") or tried or row.get("registered") \
+                or row.get("censored") or row.get("stitch") or row.get("follow_full"):
+            continue
+        if row.get("status") not in ("ok", "review") or row.get("start") is None:
+            continue
+        start_sure = min(row.get("head_peak") or 0, row.get("start_edge_peak") or 0) >= 0.95
+        end_sure = min(row.get("tail_peak") or 0, row.get("end_edge_peak") or 0) >= 0.95
+        dr, pdur = row.get("drift"), row.get("part_duration") or 0
+        if dr is None:
+            continue
+        kind = None
+        if start_sure or end_sure:
+            if dr > 0.3:
+                kind = "censored"
+            elif -0.5 * pdur < dr < -0.3:
+                kind = "stitch"
+        if kind is None:
+            # start and end agree (or neither is sure) but the check failed: map the whole part against the
+            # recording and decide from the map (head/tail outside the recording, spans missing, cut-outs)
+            from . import splice
+            try:
+                kind, o0, why = splice.classify(row)
+            except Exception as e:
+                kind, why = None, "map failed: %s" % e
+            log.info("%s: check failed, offsets agree -> map: %s (%s)", u, kind, why)
+            if kind is None:
+                row["auto_edit"] = "none"             # tried once (per pipeline version)
+                row["auto_edit_version"] = config.PIPELINE_VERSION
+                dirty = True
+                continue
+            row["edit_head"] = round(o0, 3)
+            if row.get("speed", 1.0) != 1.0:
+                row["edit_speed"] = row["speed"]
+        row[kind] = True
+        row["auto_edit"] = kind
+        row.pop("review_kept", None)
+        marked = True
+        log.info("%s: end %.1f s off -> auto %s (cut like the published part)", u, dr, kind)
+    if marked or dirty:
+        save_state(state)
+    return marked
 
 
 def write_report(run, dates, rows, timelines):
@@ -1000,14 +1386,20 @@ def cmd_censored(args, run):
         if not r:
             log.error("%s: not in the state", u)
             continue
-        if args.follow_full:
+        if args.stitch:
+            r["stitch"] = True
+            r.pop("censored", None)
+            r.pop("follow_full", None)
+        elif args.follow_full:
             r["follow_full"] = True
             r.pop("censored", None)
+            r.pop("stitch", None)
         else:
             r["censored"] = True
             r.pop("follow_full", None)
         r.pop("review_kept", None)
-        log.info("%s (%s): marked %s", u, r.get("date"), "follow-full" if args.follow_full else "censored")
+        log.info("%s (%s): marked %s", u, r.get("date"),
+                 "stitch" if args.stitch else "follow-full" if args.follow_full else "censored")
     save_state(state)
 
 
@@ -1022,6 +1414,192 @@ def cmd_norav_virtual(args, run):
         start, end = "%d-01-01" % args.year, "%d-12-31" % args.year
     for line in order.norav_virtual(start, end, execute=args.execute):
         log.info("%s%s", line, "" if args.execute else "  (dry-run)")
+
+
+def cmd_collections(args, run):
+    """Daily-lesson collections of a month built from the recordings; MDB made to match (and checked after)
+    with --execute. Virtual lessons without the Rav are removed first. Exceptions are listed, not touched."""
+    from . import order, reconcile
+    import calendar
+    state = load_state()
+    months = [args.month] if args.month else list(range(1, 13))
+    for m in months:
+        if args.execute:
+            s, e = "%d-%02d-01" % (args.year, m), "%d-%02d-%02d" % (args.year, m, calendar.monthrange(args.year, m)[1])
+            for line in order.norav_virtual(s, e, execute=True):
+                log.info("%s", line)
+        ok, path, pl = reconcile.run(state, args.year, m, execute_=args.execute)
+        with open(path) as f:
+            print(f.read())
+        log.info("collections %d-%02d %s: %s, %d exception(s) -> %s", args.year, m,
+                 "EXECUTE" if args.execute else "dry-run", "OK" if ok else "PROBLEMS", len(pl["exceptions"]), path)
+        if args.execute and not ok:
+            log.error("collections %d-%02d: check failed - stopping", args.year, m)
+            return False
+    return True
+
+
+def cmd_auto(args, run):
+    """Unattended, month by month (user OK 2026-11-30: "publish and fix automatically when all checks pass"):
+    match + cut + verify + build (converting missing full lessons), publish the parts that passed every check,
+    build the month's daily collections from the recordings and check MDB after; one exceptions list per
+    month for what no rule covers. Stops at an anomaly or a failed collection check."""
+    from . import reconcile
+    import queue as _queue
+    months = [args.month] if args.month else list(range(1, 13))
+    for m in months:
+        tag = "%d-%02d" % (args.year, m)
+        log.info("===== auto %s", tag)
+        # publish each date as soon as it passed (its parts verified, no anomaly on it) - in the background,
+        # one date at a time, while the next dates are cut; the month's collections still come after all of them
+        regq = _queue.Queue()
+
+        def reg_worker():
+            while True:
+                d = regq.get()
+                if d is None:
+                    return
+                try:
+                    cmd_register(argparse.Namespace(uids=None, year=None, dates=d, execute=True, keep_staging=False,
+                                                    replace_o=False, replace_both=False), run + "_" + tag + "_" + d)
+                except Exception:
+                    log.exception("background registration of %s failed (retried at the end of the month)", d)
+
+        rt = threading.Thread(target=reg_worker, name="register", daemon=True)
+        rt.start()
+        def reg_finish():
+            regq.put(None)
+            rt.join()
+
+        anomaly = cmd_run(argparse.Namespace(dates=None, year=args.year, month=m, limit=None, convert=True,
+                                             units=None, on_date_done=regq.put, on_finish=reg_finish), run + "_" + tag)
+        if rt.is_alive():
+            reg_finish()
+        if anomaly:
+            log.error("auto %s: anomaly on %s - stopped; that date and the rest of the month are not published "
+                      "(the dates before it were), no collections changed", tag, anomaly)
+            return False
+        state = load_state()
+        dates = sorted({r["date"] for r in state.values() if (r.get("date") or "")[:7] == tag})
+        if dates:
+            cmd_register(argparse.Namespace(uids=None, year=None, dates=",".join(dates), execute=True,
+                                            keep_staging=False, replace_o=False, replace_both=False), run + "_" + tag)
+        if not cmd_collections(argparse.Namespace(year=args.year, month=m, execute=True), run + "_" + tag):
+            return False
+        write_exceptions(tag)
+    return True
+
+
+GAP_DAYS = 7
+
+
+def gap_candidates(state, full, gaps):
+    """Make sure a span no part covers really has no MDB part (user 2026-12-01: those spans are censored -
+    "if you are sure you dont find parts for them in mdb just list them"): every unmatched in-scope part
+    dated within +-GAP_DAYS that fits the span is searched for in this recording. -> {(a, e): {checked, hits}}"""
+    rd = datetime.date.fromisoformat(re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(full)).group(0))
+    F = Full(full)
+    cands = [(F.path, F.stream, F.env)]
+    rows = [r for r in state.values() if not r.get("registered") and r.get("media_path")
+            and os.path.exists(r["media_path"]) and r.get("part_duration")
+            and r.get("status") in ("no_match", "no_source", "no_full", "no_recording", "review", "error")
+            and not mdb.row_nonlesson(r)
+            and abs((datetime.date.fromisoformat(r["date"]) - rd).days) <= GAP_DAYS
+            and (r.get("full") != full)]
+    out = {}
+    for a, e in gaps:
+        res = out.setdefault((a, e), {"checked": 0, "hits": []})
+        for r in rows:
+            if r["part_duration"] > (e - a) + 60:
+                continue
+            res["checked"] += 1
+            m = None
+            try:
+                m = amatch.locate(r["media_path"], r["part_duration"], cands) or \
+                    amatch.locate_speed(r["media_path"], r["part_duration"], cands)
+            except Exception as ex:
+                log.info("  gap check %s: %s", r["part_uid"], ex)
+            if not m:
+                continue
+            t = m["delta_head"] if m.get("delta_head") is not None else m.get("delta_tail")
+            if t is not None and a - 60 <= t <= e + 60 and max(m.get("peak_head") or 0, m.get("peak_tail") or 0) >= 0.9:
+                res["hits"].append((r["part_uid"], t))
+                log.info("  gap %s %s-%s: part %s found at %s", os.path.basename(full), hms(a), hms(e), r["part_uid"], hms(t))
+    return out
+
+
+def write_exceptions(tag):
+    """What no rule covered in a month: unpublished in-scope parts and collection exceptions -> one list."""
+    import glob as _g
+    state = load_state()
+    lines = ["exceptions %s (%s)" % (tag, time.strftime("%Y-%m-%d %H:%M")), ""]
+    rows = sorted((r for r in state.values() if (r.get("date") or "")[:7] == tag and not r.get("registered")
+                   and r.get("status") not in mdb.OUT_OF_SCOPE and not mdb.row_nonlesson(r)), key=lambda r: (r["date"], r.get("start") or 0))
+    lines.append("== parts not published (%d)" % len(rows))
+    for r in rows:
+        why = r.get("verify_fail") or r.get("reason") or r.get("register_error") or ""
+        fl = [f for f in (r.get("pipeline") or {}).get("rules", []) if f.startswith(("listen", "lang-check-failed"))]
+        lines.append("  %s %s %-10s %-45s %s %s" % (r["date"], r["part_uid"], r.get("status"),
+                                                   (r.get("title") or r.get("media_name") or "")[:45], why[:160], " ".join(fl)))
+    # recordings with long spans no MDB part covers (content never published as a part, or a part not found)
+    recs = {}
+    for r in state.values():
+        if r.get("full") and r.get("start") is not None and r.get("status") not in ("no_match", "no_source", "no_full",
+                                                                                        "no_recording"):
+            b = os.path.basename(r["full"])
+            if tag in b:
+                recs.setdefault(b, []).append(r)
+    # ... and recordings no part matched at all (2010-10-16 erev: whole recording uncovered, never listed)
+    paths = {os.path.basename(r["full"]): r["full"] for rs in recs.values() for r in rs}
+    y, mo = tag.split("-")
+    for dd in sorted(_g.glob(os.path.join(config.SOURCES, y, mo, "[0-3][0-9]"))):
+        for p in full_lessons("%s-%s-%s" % (y, mo, os.path.basename(dd)), state):
+            b = os.path.basename(p)
+            if tag in b and b not in recs:
+                recs[b], paths[b] = [], p
+    gaps = []
+    for b, rs in sorted(recs.items()):
+        rs.sort(key=lambda r: r["start"])
+        fpath = paths[b]
+        edges, prev = [], 0.0
+        for r in rs:
+            if r["start"] - prev >= 600:
+                edges.append((prev, r["start"]))
+            # a stitched part keeps start+duration as its end; its last recording segment is the real end
+            rec_ends = [x["b"] / 25.0 for x in r.get("segments") or [] if isinstance(x, dict) and x.get("src") == "rec"]
+            prev = max([prev, r["end"]] + rec_ends)
+        full = (rs[0].get("full_duration") if rs else None) or audio.duration(fpath)
+        if full - prev >= 600:
+            edges.append((prev, full))
+        if edges:
+            try:
+                from . import original as _o
+                tl = _o.timeline(fpath)
+                orig, off = tl.get("original"), tl.get("offset") or 0
+            except Exception:
+                orig, off = None, 0
+        found = gap_candidates(state, fpath, edges) if edges else {}
+        for a, e in edges:
+            hits = found.get((a, e), {}).get("hits", [])
+            n = found.get((a, e), {}).get("checked", 0)
+            if hits:
+                gaps.append("  %-62s %s-%s: MDB part(s) found in it: %s - to process" % (
+                    b, hms(a), hms(e), ", ".join("%s at %s" % (u, hms(t)) for u, t in hits)))
+                continue
+            # for the user to check (2026-12-01: "i should check it, it maybe censored") - never made into units
+            gaps.append("  %-62s %s-%s (%d min) no part in MDB (checked %d unmatched part(s) of +-%d days)"
+                        "\n      %s\n      %s" % (
+                b, hms(a), hms(e), (e - a) / 60, n, GAP_DAYS, fpath,
+                "%s  %s-%s" % (orig, hms(a + off), hms(e + off)) if orig else "(no original found)"))
+    lines += ["", "== recording spans without a part (%d)" % len(gaps)] + gaps
+    ex = sorted(_g.glob(os.path.join(config.REPORTS, "collections_%s_*_exceptions.json" % tag)))
+    cx = json.load(open(ex[-1])) if ex else []
+    lines += ["", "== collections left as they are (%d)" % len(cx)] + ["  " + e["text"] for e in cx]
+    os.makedirs(os.path.join(config.REPORTS, "exceptions"), exist_ok=True)   # one folder for the monthly lists
+    out = os.path.join(config.REPORTS, "exceptions", "exceptions_%s.txt" % tag)
+    with open(out, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    log.info("exceptions %s: %d part(s), %d collection(s) -> %s", tag, len(rows), len(cx), out)
 
 
 def cmd_lesson_collection(args, run):
@@ -1043,7 +1621,8 @@ def cmd_register(args, run):
         want = (lambda d: d[:4] == str(args.year)) if args.year else (lambda d: d in set(args.dates.split(",")))
         uids = sorted((u for u, r in state.items() if r.get("date") and want(r["date"]) and r.get("verified")
                        and r.get("status") == "ok" and not r.get("registered")
-                       and "lang-check-failed" not in (r.get("pipeline") or {}).get("rules", [])),
+                       and "lang-check-failed" not in (r.get("pipeline") or {}).get("rules", [])
+                       and not any(f.startswith("listen") for f in (r.get("pipeline") or {}).get("rules", []))),
                       key=lambda u: (state[u]["date"], state[u].get("start") or 0))
         log.info("%d verified, unpublished part(s) selected", len(uids))
     for uid in uids:
@@ -1078,6 +1657,19 @@ def cmd_register(args, run):
             continue
         if not row.get("lesson"):
             lessons.build(state, {row["date"]})        # attach the recording/order info for WFDB
+        prev_layout = row.get("o_layout")
+        if outputs.FULL_ORI.match(row.get("full_name") or "") and args.execute:
+            # cut from a non-Hebrew original: mlt_o must lead with that language (built before 2026-12-05 heb-first)
+            want_ori = outputs.FULL_ORI.match(row["full_name"]).group(1)
+            if prev_layout != "%s-first" % want_ori:
+                try:
+                    outputs.rebuild_o_audio(row)
+                    row["o_layout"] = outputs.o_layout(row)
+                    save_state(state)
+                    log.info("%s: mlt_o audio rebuilt %s -> %s %s", uid, prev_layout, row["o_layout"], row["languages"])
+                except Exception:
+                    log.exception("%s: mlt_o audio rebuild failed, not published", uid)
+                    continue
         try:
             res = publish.register(row, dry_run=not args.execute)
         except Exception as e:
@@ -1106,6 +1698,36 @@ def cmd_register(args, run):
         with open(out, "w") as f:
             json.dump(done, f, ensure_ascii=False, indent=1)
         log.info("registered %d part(s); %s", len(done), out)
+
+
+def cmd_from_mdb(args, run):
+    """Parts the user named, with no recording: mlt_s + mlt_o from the part's own MDB files (frommdb.py).
+    Only on request - an unmatched part is never built from MDB automatically."""
+    from . import frommdb
+    state = load_state()
+    for uid in [u.strip() for u in args.uids.split(",") if u.strip()]:
+        used = {r.get("out_name") for u, r in load_state().items() if u != uid}     # its own old name is free
+        row = state.get(uid)
+        if not row:
+            log.error("%s: not in the state (run its date first)", uid)
+            continue
+        if row.get("registered") or row.get("verified"):
+            log.info("%s: already %s", uid, "published" if row.get("registered") else "built")
+            continue
+        part = next((p for p in mdb.list_parts(row["date"]) if p["uid"] == uid), None)
+        if not part:
+            log.error("%s: not among the MDB parts of %s", uid, row["date"])
+            continue
+        try:
+            frommdb.build(row, part, used)
+            log.info("%s: built from MDB files -> %s (+ %s) langs=%s", uid, row["out_name"], row["o_name"],
+                     row.get("languages"))
+        except Exception as e:
+            log.exception("%s: build from MDB failed", uid)
+            row.update(verified=False, status="error", reason="from MDB: %s" % str(e)[:250])
+        st = load_state()
+        st[uid] = row
+        save_state(st)
 
 
 def main():
@@ -1157,10 +1779,20 @@ def main():
     ce = sub.add_parser("censored", help="mark parts as censored: cut like the published part (splices)")
     ce.add_argument("--uids", required=True)
     ce.add_argument("--follow-full", action="store_true", help="the full lesson was censored, not the part: cut by the full")
+    ce.add_argument("--stitch", action="store_true",
+                    help="the part has content the recording lacks: stitch those spans in from the MDB files")
     nv = sub.add_parser("norav-virtual", help="virtual lessons without the Rav out of daily collections (dry-run unless --execute)")
     nv.add_argument("--year", type=int, required=True)
     nv.add_argument("--month", type=int)
     nv.add_argument("--execute", action="store_true")
+    sub.add_parser("api", help="on-demand lesson endpoint (POST /lesson, GET /jobs/<id>) next to the month chain")
+    au = sub.add_parser("auto", help="unattended month(s): run, publish what passed, collections, exceptions list")
+    au.add_argument("--year", type=int, required=True)
+    au.add_argument("--month", type=int)
+    co = sub.add_parser("collections", help="daily collections of a month from the recordings (dry-run unless --execute)")
+    co.add_argument("--year", type=int, required=True)
+    co.add_argument("--month", type=int)
+    co.add_argument("--execute", action="store_true")
     lc = sub.add_parser("lesson-collection", help="units into one daily-lesson collection (dry-run unless --execute)")
     lc.add_argument("--units", required=True, help="unit uids in lesson order (named/positioned 1..n)")
     lc.add_argument("--into", required=True, help="uid of one of their daily collections, or 'new'")
@@ -1176,12 +1808,19 @@ def main():
     fd.add_argument("--month", type=int)
     fd.add_argument("--limit", type=int)
     fd.add_argument("--execute", action="store_true")
+    fm = sub.add_parser("from-mdb", help="parts with no recording: build mlt_s/mlt_o from their MDB files (user's call)")
+    fm.add_argument("--uids", required=True, help="comma-separated part uids")
     args = ap.parse_args()
     run = time.strftime("%Y-%m-%d_%H-%M-%S")
     setup_logging(run)
     log.info("partcut %s run=%s", " ".join(sys.argv[1:]), run)
-    {"cut": cmd_cut, "convert": cmd_convert, "register": cmd_register, "rebuild-o": cmd_rebuild_o, "lesson-map": cmd_lesson_map, "run": cmd_run,
-     "fix-order": cmd_fix_order, "fix-duration": cmd_fix_duration, "rename-date": cmd_rename_date, "lesson-collection": cmd_lesson_collection, "censored": cmd_censored, "norav-virtual": cmd_norav_virtual}[args.cmd](args, run)
+    if args.cmd == "api":
+        from . import api
+        return api.serve()
+    res = {"cut": cmd_cut, "convert": cmd_convert, "register": cmd_register, "rebuild-o": cmd_rebuild_o, "lesson-map": cmd_lesson_map, "run": cmd_run,
+     "fix-order": cmd_fix_order, "fix-duration": cmd_fix_duration, "rename-date": cmd_rename_date, "lesson-collection": cmd_lesson_collection, "censored": cmd_censored, "norav-virtual": cmd_norav_virtual, "collections": cmd_collections, "auto": cmd_auto, "from-mdb": cmd_from_mdb}[args.cmd](args, run)
+    if res is False:                    # a command that reports failure (auto, collections) -> non-zero exit
+        sys.exit(1)
 
 
 if __name__ == "__main__":

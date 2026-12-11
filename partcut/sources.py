@@ -60,12 +60,62 @@ def is_converted(orig):
     return None
 
 
+# originals whose name carries a wrong date: name -> the real recording date. They are used through a link
+# named with the real date (cache/renamed), so the conversion (mpg.sh names it from the file name), the parts
+# and every file name carry the real date.
+WRONG_DATE = {
+    "mlt_o_rav_2012-08-02_lesson_full.mpg": "2012-09-02",     # user 2026-12-06: "its actually 2-9-2012"
+}
+
+
+# originals used under another name, through a link in cache/renamed: real file name -> name to use
+RENAMED = {n: __import__("re").sub(r"\d{4}-\d{2}-\d{2}", real, n, count=1) for n, real in WRONG_DATE.items()}
+# Berlin congress 2011-01-28..30 (user 2026-12-10 "berlin is in scope, do it like kharkov"): Russian originals named
+# rus_o_ (no "mlt"); only a0 carries sound (the Rav's Russian, L=R, other tracks silent). Named like Kharkov
+# (mltrus_o_) so CONGRESS_ABROAD / mpg_ori.sh / FULL_ORI handle them. Top-level files only (the copies in
+# 2011-01-28_lesson_congress/ are ignored).
+for _d, _ns in (("2011-01-28", (1, 2, 3)), ("2011-01-29", (4, 5, 6)), ("2011-01-30", (7,))):
+    for _n in _ns:
+        RENAMED["rus_o_rav_%s_lesson_congress_n%d.mpg" % (_d, _n)] = "mltrus_o_rav_%s_lesson_congress_n%d.mpg" % (_d, _n)
+
+# recordings whose sound is ANOTHER FEED than the MDB parts' audio (user 2026-12-10, Berlin: the parts' audio
+# came from the translation-system recorder, the mpg has the camera sound - same speech, waveforms differ,
+# peak ~0.4). The HQ part takes the camera sound; matching/verification use the loudness envelope (other_feed()).
+OTHER_FEED = {converted_name(new) for old, new in RENAMED.items() if old.startswith("rus_o_rav_2011-01-")}
+
+
+def other_feed(path):
+    return bool(path) and os.path.splitext(os.path.basename(path))[0] in OTHER_FEED
+
+
+def renamed(name):
+    """the link (name to use) for an original in RENAMED -> path, or None"""
+    new = RENAMED.get(name)
+    if not new:
+        return None
+    hits = glob.glob(os.path.join(ORIGINAL_ROOT, "*", name[name.find("20"):][:4], name))
+    if not hits:
+        return None
+    d = os.path.join(config.CACHE, "renamed")
+    os.makedirs(d, exist_ok=True)
+    link = os.path.join(d, new)
+    if not os.path.islink(link):
+        os.symlink(hits[0], link)
+    return link
+
+
 def originals(date):
     """(unconverted, converted_paths) originals for `date` in ShiurBoker/Special."""
     y = date[:4]
     todo, done = [], []
+    fixed = [x for x in (renamed(n) for n, new in RENAMED.items() if "_%s_" % date in new) if x]
+    abroad = [x for x in fixed if CONGRESS_ABROAD.match(os.path.basename(x))]
+    fixed = [x for x in fixed if x not in abroad]
     for folder in FOLDERS:
-        for p in sorted(glob.glob(os.path.join(ORIGINAL_ROOT, folder, y, "*%s*" % date))):
+        for p in sorted(glob.glob(os.path.join(ORIGINAL_ROOT, folder, y, "*%s*" % date))) + \
+                [x for x in fixed if folder == FOLDERS[0]]:
+            if os.path.basename(p) in RENAMED:             # used through its link
+                continue
             if not p.lower().endswith(EXTS) or not os.path.isfile(p):
                 continue
             c = is_converted(p)
@@ -75,7 +125,28 @@ def originals(date):
                 done.append(c)
             else:
                 log.info("%s already converted (%s) but file not found locally", os.path.basename(p), c)
+    # congress lessons and workshops of the Rav recorded abroad (user 2026-12-05 "lessons and workshops":
+    # Kharkov 2012-08 mltrus_o_rav_..._lesson_congress_n1 / _rawmaterial_congress_sadna-1, Russian original)
+    for folder in ("Rawmaterial", "LT"):
+        for p in sorted(glob.glob(os.path.join(ORIGINAL_ROOT, folder, y, "*%s*" % date))) + \
+                (abroad if folder == "Rawmaterial" else []):
+            if not CONGRESS_ABROAD.match(os.path.basename(p)) or not p.lower().endswith(EXTS) or not os.path.isfile(p):
+                continue
+            c = is_converted(p)
+            if c is None:
+                todo.append(p)
+            elif os.path.exists(c):
+                done.append(c)
     return todo, done
+
+
+CONGRESS_ABROAD = __import__("re").compile(r"^mlt([a-z]{3})_o_rav_\d{4}-\d{2}-\d{2}_(lesson|rawmaterial|program)_congress_(n\d|sadna)", __import__("re").I)
+
+
+def original_language(orig):
+    """3-letter original language of an original by its name: mltrus_o_... -> rus; mlt_o_... -> heb."""
+    m = CONGRESS_ABROAD.match(os.path.basename(orig))
+    return m.group(1).lower() if m else "heb"
 
 
 def envelope_of(path):

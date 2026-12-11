@@ -12,6 +12,7 @@ import logging
 import subprocess
 
 import numpy as np
+import requests
 
 from . import audio, langs, mdb
 
@@ -100,6 +101,17 @@ def classify(row, part, original_language=None):
     if original_language:
         protect.add(ISO.get(original_language, original_language))
     cand = {i: l for i, l in have.items() if l not in protect}
+    silent_tr = set()
+    # a non-Hebrew original whose recording has no translation channels (Berlin 2011-01: only the Russian has
+    # sound): its silent tracks (Hebrew included) are replaced from the unit's MDB files, else dropped
+    if original_language and ISO.get(original_language, original_language) != "heb":
+        added = {a["lang"] for a in row.get("added_langs") or []}
+        for i, l in have.items():
+            if l in ("src", ISO.get(original_language, original_language)) or l in added or i == ref:
+                continue
+            if float(np.sqrt(np.mean(_pcm(S, i, dur * 0.5, 60.0) ** 2))) < SILENT_RMS:
+                cand[i] = l
+                silent_tr.add(i)
 
     refsig = _decode(S, ref)
     info = {}
@@ -150,7 +162,7 @@ def classify(row, part, original_language=None):
     decisions = {}
     for i, l in sorted(cand.items(), key=lambda x: x[1]):
         d = info[i]
-        if d["rms"] < SILENT_RMS:
+        if d["rms"] < SILENT_RMS and not (i in silent_tr and l in trans):
             decisions[l] = ("drop", "silent")
             continue
         frac, first = d["translated"], d["first"]
@@ -159,7 +171,7 @@ def classify(row, part, original_language=None):
         if frac >= 0.02 and first is not None and first > start_limit and frac < 0.10:
             decisions[l] = ("drop", "partial translation not from the start (%s)" % where)
             continue
-        is_copy = frac < 0.02
+        is_copy = frac < 0.02 or i in silent_tr
         group = in_group.get(i)
         if not is_copy and not group:
             if i in partly:
@@ -168,14 +180,21 @@ def classify(row, part, original_language=None):
             else:
                 decisions[l] = ("keep", "translation (%s)" % where)
             continue
-        why = ("no translation (%d%% copy of the original%s)" % (round(100 * d["copy"]),
+        why = "silent (the recording has no %s channel)" % l if i in silent_tr else \
+              ("no translation (%d%% copy of the original%s)" % (round(100 * d["copy"]),
                "" if not d["copy_delays_ms"] else ", delayed %s ms" % d["copy_delays_ms"])) if is_copy else \
               "same voice as %s" % ",".join(info[j]["lang"] for j in group if j != i)
+        path = None
         if l in trans:
+            try:
+                path = langs.fetch(trans[l])
+            except requests.HTTPError as e:     # listed in MDB, not on the CDN (2022-01-03 zNzj94bs: unpublished, 404)
+                log.info("  %s: %s not downloadable (%s) - as if there were no MDB file", row["part_uid"],
+                         trans[l]["name"], e.response.status_code if e.response is not None else e)
+        if path:
             if offset is None:
                 ref_off = langs.measure_offset(row, trans, have)
                 offset = ref_off["offset"] if ref_off else (row.get("head_offset") or 0.0)
-            path = langs.fetch(trans[l])
             t = dur * 0.5
             hit, pk, method = audio.locate(path, t, S, t + offset - 3, 20, 26, None, "0:%d" % i)
             if hit is not None and method == "wave" and pk >= MATCH_FILE and not is_copy:
@@ -184,7 +203,8 @@ def classify(row, part, original_language=None):
                 decisions[l] = ("replace", why + "; track does not match its MDB file (%.2f) -> MDB file %s"
                                 % (pk, trans[l]["name"]))
         else:
-            decisions[l] = ("drop", why + "; no MDB file for %s" % l)
+            decisions[l] = ("drop", why + ("; MDB file for %s not downloadable" % l if l in trans else
+                                           "; no MDB file for %s" % l))
     row["track_decisions"] = {l: {"action": a, "why": w} for l, (a, w) in decisions.items()}
     row["track_offset"] = offset
     for l, (a, w) in sorted(decisions.items()):

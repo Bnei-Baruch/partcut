@@ -21,6 +21,11 @@ def duration(path):
 def heb_stream(path):
     """ffmpeg map spec for the Hebrew audio track (by language tag, not index)."""
     audio = [s for s in probe(path)["streams"] if s["codec_type"] == "audio"]
+    # the original language is always the first track (mpg.sh / mpg_ori.sh): a recording in another language
+    # (Kharkov congress 2012: a0 = rus) is matched on it - the parts' original files are in that language
+    t0 = ((audio[0].get("tags") or {}).get("language") or "") if audio else ""
+    if t0 and t0 not in ("heb", "src", "und"):
+        return "0:%d" % audio[0]["index"]
     for s in audio:
         if (s.get("tags") or {}).get("language") == "heb":
             return "0:%d" % s["index"]
@@ -59,6 +64,10 @@ def xcorr(needle, hay):
     wvar = (csum2[n:] - csum2[:-n]) - wsum * wsum / n
     den = np.sqrt(np.maximum(wvar, 1e-12)) * np.linalg.norm(needle)
     score = num / den
+    # silent windows (RMS < -80 dB): their variance is only cumsum rounding noise, which gave impossible
+    # "peaks" of 28..342 on digital silence (Berlin 2011-01 originals); a real normalized peak is <= 1
+    score[wvar < n * 1e-8] = 0.0
+    score[score > 1.0 + 1e-6] = 0.0
     i = int(np.argmax(score))
     return i, float(score[i])
 

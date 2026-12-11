@@ -22,6 +22,7 @@ log = logging.getLogger("partcut.amatch")
 ENV_SR = 200
 NEEDLE = 20.0
 MIN_PEAK = 0.5
+ENV_MIN_PEAK = 0.8      # other-feed recordings (sources.other_feed): envelope match
 SPEECH_RMS = 0.01
 
 
@@ -68,6 +69,8 @@ def confirm(media, t0, full, stream, est):
     t, pk, method = audio.locate(media, t0, full, est - 10, NEEDLE, NEEDLE + 20, None, stream)
     if t is not None and method == "wave" and pk >= MIN_PEAK:
         return round(t - t0, 3), round(pk, 3)
+    if t is not None and method == "env" and pk >= ENV_MIN_PEAK and sources.other_feed(full):
+        return round(t - t0, 3), round(pk, 3)
     return None
 
 
@@ -89,10 +92,28 @@ def locate(media, pdur, fulls):
     """-> dict(full, t0_head, t0_tail, delta_head, delta_tail, peak_head, peak_tail) or None."""
     h, t = anchors(media, pdur)
     hit = search(media, h, fulls)
+    # a part that starts up to a second before the recording (mJzNUlmw: -0.48 s) has no full needle at its
+    # first sound: the same head a little later
+    for shift in (1, 5, 30):
+        if hit or h + shift + 60 > t:
+            break
+        hit = search(media, h + shift, fulls)
+        if hit:
+            h += shift
     if hit:
         path, dh, ph = hit
         stream = next(s for p, s, _ in fulls if p == path)
         tl = confirm(media, t, path, stream, dh + t)          # tail where it should be
+        if not tl:
+            # the last seconds are often the closing music = the opening music (found at the START of the
+            # recording, 2010-09-24 wwvlTrIq): confirm the tail a bit earlier, where the Rav still speaks
+            for back in (30, 60, 120, 240):
+                if t - back <= h + 60:
+                    break
+                c = confirm(media, t - back, path, stream, dh + t - back)
+                if c:
+                    tl, t = c, t - back
+                    break
         if not tl:
             g = search(media, t, [x for x in fulls if x[0] == path])
             tl = (g[1], g[2]) if g else None
@@ -142,7 +163,28 @@ def speed_fit(media, pdur, path, env, n=7):
         i = int(np.argmax(sc))
         pts.append((float(t0), i / ENV_SR, float(sc[i])))
     pts = [p for p in pts if p[2] >= 0.7]
-    while len(pts) >= 4:
+    # edited parts (cut-outs): the points after a cut sit on a parallel line - keep the largest set of points
+    # that lie on one line (pairwise), then fit that (2026-11-30, 09-17 Kol Nidre parts)
+    if len(pts) >= 3:
+        best = []
+        for i in range(len(pts)):
+            for j in range(i + 1, len(pts)):
+                (t1, f1, _), (t2, f2, _) = pts[i], pts[j]
+                b = (f2 - f1) / (t2 - t1)
+                if abs(b - 1) > MAX_SPEED_DEV:
+                    continue
+                inl = [p for p in pts if abs(p[1] - (f1 + b * (p[0] - t1))) <= 0.1]
+                if len(inl) > len(best):
+                    best = inl
+        if len(best) >= 3 and len(best) < len(pts):
+            pts = best
+    while len(pts) >= 4 or (len(pts) == 3 and len(pts) == len(set(p[0] for p in pts))):
+        if len(pts) == 3:
+            t = np.array([p[0] for p in pts]); f = np.array([p[1] for p in pts])
+            b, a = np.polyfit(t, f, 1)
+            res = np.abs(f - (a + b * t))
+            return {"a": float(a), "b": float(b), "resid": float(res.max()),
+                    "min_score": min(p[2] for p in pts), "points": 3}
         t = np.array([p[0] for p in pts]); f = np.array([p[1] for p in pts])
         b, a = np.polyfit(t, f, 1)
         res = np.abs(f - (a + b * t))
@@ -164,6 +206,8 @@ def locate_speed(media, pdur, fulls):
         b = fit["b"]
         th, ph = confirm_speed(media, h, path, stream, fit["a"] + b * h, b)
         tt, pt = confirm_speed(media, t, path, stream, fit["a"] + b * t, b)
+        if ph >= MIN_PEAK and pt < MIN_PEAK:     # cut-outs before the tail: look further along the recording
+            tt, pt = confirm_speed(media, t, path, stream, fit["a"] + b * t + 1400, b, window=3000.0)
         if ph < MIN_PEAK or pt < MIN_PEAK:
             continue
         # start and end are placed independently (waveform, near the fit); if they disagree the part is not
@@ -173,4 +217,47 @@ def locate_speed(media, pdur, fulls):
             best = {"full": path, "t0_head": h, "t0_tail": t, "speed": round(fit["b"], 6),
                     "delta_head": round(a_h, 3), "delta_tail": round(a_t + (b - 1) * pdur, 3),
                     "peak_head": ph, "peak_tail": pt, "fit_resid": round(fit["resid"], 3)}
+    return best
+
+
+def locate_speed_edited(media, pdur, fulls):
+    """Speed-shifted AND edited parts (cut-outs break one straight line through the part): the speed comes from
+    neighbouring envelope points that agree (pairs on one segment), head and tail are then placed independently
+    by a speed-corrected waveform check of their own envelope hits. -> same dict as locate_speed() or None."""
+    best = None
+    h, t = anchors(media, pdur)
+    for path, stream, env in fulls:
+        pts = []
+        for t0 in np.linspace(min(60.0, pdur * 0.1), max(0.0, pdur - NEEDLE - 30), 13):
+            ne = audio.envelope(audio.pcm(media, float(t0), NEEDLE, 8000), 8000, ENV_SR)
+            if len(ne) == 0 or len(env) < len(ne):
+                continue
+            sc = np.nan_to_num(sources._score(env, ne), nan=-2.0)
+            i = int(np.argmax(sc))
+            if sc[i] >= 0.7:
+                pts.append((float(t0), i / ENV_SR))
+        slopes = [(f2 - f1) / (t2 - t1) for (t1, f1), (t2, f2) in zip(pts, pts[1:])]
+        slopes = [b for b in slopes if 0.0005 < abs(b - 1) <= MAX_SPEED_DEV]
+        if len(slopes) < 2:
+            continue
+        b = float(np.median(slopes))
+        if sum(abs(x - b) < 0.0003 for x in slopes) < 2:
+            continue
+        found = {}
+        for side, t0 in (("head", h), ("tail", t)):
+            ne = audio.envelope(audio.pcm(media, t0, NEEDLE, 8000), 8000, ENV_SR)
+            if len(ne) == 0 or len(env) < len(ne):
+                continue
+            for i in sources._top(sources._score(env, ne), 5):
+                ft, pk = confirm_speed(media, t0, path, stream, i / ENV_SR, b, window=8.0)
+                if ft is not None and pk >= MIN_PEAK and pk > found.get(side, (0, 0))[1]:
+                    found[side] = (ft, pk)
+        if "head" not in found or "tail" not in found:
+            continue
+        (th, ph), (tt, pt) = found["head"], found["tail"]
+        a_h, a_t = th - b * h, tt - b * t
+        if best is None or ph + pt > best["peak_head"] + best["peak_tail"]:
+            best = {"full": path, "t0_head": h, "t0_tail": t, "speed": round(b, 6),
+                    "delta_head": round(a_h, 3), "delta_tail": round(a_t + (b - 1) * pdur, 3),
+                    "peak_head": ph, "peak_tail": pt, "fit_resid": None}
     return best

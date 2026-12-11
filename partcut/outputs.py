@@ -7,6 +7,7 @@
       no src/ori (old recordings have no separate original track; src is only a copy of heb);
       heb first (nginx-vod makes the first audio track the default), then languages alphabetically
 """
+import re
 import logging
 import os
 import subprocess
@@ -88,9 +89,10 @@ def _set_comment(path, comment):
     os.replace(tmp, path)
 
 
-def build_o(s_path, o_path, tracks, comment=None):
-    """mlt_o audio from the final mlt_s: `tracks` = [(stream_index, lang)], heb first, then A-Z, no src."""
-    tracks = sorted(tracks, key=lambda t: (t[1] != "heb", t[1]))
+def build_o(s_path, o_path, tracks, comment=None, first="heb"):
+    """mlt_o audio from the final mlt_s: `tracks` = [(stream_index, lang)], the original language first (heb, or
+    rus for a congress taught in Russian), then heb, then A-Z, no src."""
+    tracks = sorted(tracks, key=lambda t: (t[1] != first, t[1] != "heb", t[1]))
     remux(s_path, o_path, tracks[0][0], tracks[1:], tracks[0][1], tracks[0][1])
     if comment:   # keep the WFDB id of an already registered part
         _set_comment(o_path, comment)
@@ -111,13 +113,30 @@ def _add_files(row, o_path, adds, offset):
     tmp = o_path + ".add.mp4"
     subprocess.run(cmd + ["-t", "%.3f" % row["cut_duration"], "-movflags", "+faststart", tmp], check=True)
     have = langs.cut_langs(tmp)
-    build_o(tmp, o_path, [(i, l) for i, l in have.items()])   # re-sort (video copied by remux)
+    build_o(tmp, o_path, [(i, l) for i, l in have.items()], first=o_first(row))   # re-sort (video copied by remux)
     os.remove(tmp)
+
+
+FULL_ORI = re.compile(r"^mlt([a-z]{3})_s_")
+
+
+def o_first(row):
+    """3-letter language of mlt_o's first track: the original's (src) language"""
+    from . import tracks
+    return tracks.ISO.get(row.get("original_language") or "he", row.get("original_language") or "heb")
+
+
+def o_layout(row):
+    return "%s-first" % o_first(row)
 
 
 def o_audio(row, part, o_path):
     """Build mlt_o's audio per the track classification (see tracks.py). Returns MDB 2-letter languages."""
     from . import tracks
+    m = FULL_ORI.match(row.get("full_name") or "")
+    if m:   # cut from a non-Hebrew original (mltrus_s_...): its language, whatever the unit's properties say
+        three = m.group(1)
+        row["original_language"] = next((k for k, v in tracks.ISO.items() if v == three), three)
     if row.get("original_language") is None:
         props = mdb._get("/content_units/%d/" % row["part_id"]).get("properties") or {}
         row["original_language"] = props.get("original_language") or ""
@@ -125,7 +144,7 @@ def o_audio(row, part, o_path):
     ordered = [(i, l) for i, l in sorted(have.items()) if i >= 2]
     dec = tracks.classify(row, part, row["original_language"])
     keep = [(i, l) for i, l in ordered if dec.get(l, ("keep", ""))[0] == "keep"]
-    build_o(row["staging"], o_path, keep)
+    build_o(row["staging"], o_path, keep, first=o_first(row))
     repl = [l for l, (a, _) in dec.items() if a == "replace"]
     if repl:
         trans = langs.unit_translations(part)
@@ -158,7 +177,7 @@ def rebuild_o(row):
     from . import original
     original.rebuild_o_video(row)
     row.update(o_size=os.path.getsize(row["o_staging"]), o_sha1=cut.sha1(row["o_staging"]),
-               o_duration=round(audio.duration(row["o_staging"]), 3), languages=langs_mdb, o_layout="heb-first")
+               o_duration=round(audio.duration(row["o_staging"]), 3), languages=langs_mdb, o_layout=o_layout(row))
 
 
 def build(row, part):
@@ -177,6 +196,6 @@ def build(row, part):
     row.update(
         cut_duration=round(audio.duration(s_path), 3), size=os.path.getsize(s_path), sha1=cut.sha1(s_path),
         o_name=o_name, o_staging=o_path, o_size=os.path.getsize(o_path), o_sha1=cut.sha1(o_path),
-        o_duration=round(audio.duration(o_path), 3), languages=langs_mdb, outputs_built=True, o_layout="heb-first")
+        o_duration=round(audio.duration(o_path), 3), languages=langs_mdb, outputs_built=True, o_layout=o_layout(row))
     log.info("  %s: built mlt_s + %s  langs=%s dropped_silent=%s not_on_unit=%s",
              row["part_uid"], o_name, langs_mdb, row["langs_dropped_silent"], row["langs_not_on_unit"])

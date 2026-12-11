@@ -41,7 +41,7 @@ VERIFY_MIN_TEXT = 0.8
 VERIFY_MAX_OFFSET = 1.2   # stream-copy may start up to one GOP (1 s) early
 VERIFY_MAX_DUR_DIFF = 1.5
 ORDER_TOLERANCE = 5.0
-PIPELINE_VERSION = "2026-11-26.2"   # ger->tur label fix (mpg until 2009-11-29); nHD rendition
+PIPELINE_VERSION = "2026-12-02.1"   # long cut-outs, weak-copy maps, first-frame anchor, sync-lag correction
 ENCODE_WORKERS = int(os.environ.get("PARTCUT_WORKERS", "3"))   # GPU saturates at ~3 encodes (13.5x vs 14.5x at 4)
 # No uploads to stp in this daily window (local time of the station, Asia/Jerusalem) - user request 2026-11-26.
 UPLOAD_PAUSE = os.environ.get("PARTCUT_UPLOAD_PAUSE", "05:00-08:00")

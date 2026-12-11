@@ -21,7 +21,7 @@ import time
 
 import requests
 
-from . import audio, config, cut, mdb
+from . import audio, config, cut, mdb, outputs
 
 log = logging.getLogger("partcut.publish")
 
@@ -62,7 +62,7 @@ def plan(row, sid, s_meta, o_meta):
     rd = mdb.real_date(row)
     y, m, d = rd.split("-")
     s_name, o_name = row["out_name"] + ".mp4", row["o_name"] + ".mp4"
-    langs3 = _tracks(row["o_staging"])          # mlt_o: heb first, no ori
+    langs3 = _tracks(row["o_staging"])          # mlt_o: original language first (heb), no src
     insert = {
         "station": STATION, "user": USER, "workflow_id": sid,
         "insert_type": INSERT_TYPE, "mode": "new", "content_unit_uid": row["part_uid"],
@@ -82,7 +82,7 @@ def plan(row, sid, s_meta, o_meta):
         "source_id": sid, "sha1": s_meta["sha1"], "file_name": row["out_name"], "date": rd,
         "line": {
             "lid": sid, "uid": row["part_uid"], "unit_id": row["part_id"], "content_type": "LESSON_PART",
-            "collection_type": "DAILY_LESSON", "language": "heb", "lecturer": "rav",
+            "collection_type": "DAILY_LESSON", "language": outputs.o_first(row), "lecturer": "rav",
             "auto_name": row["out_name"], "final_name": row["out_name"], "manual_name": None,
             "capture_date": rd, "film_date": rd, "require_test": False, "has_translation": True,
         },
@@ -139,7 +139,8 @@ def register(row, dry_run=True):
     if not dry_run:
         wait_upload_window()
     part = {"files": mdb._get("/content_units/%d/files/" % row["part_id"]) or []}
-    if mdb.has_hq_file(part) or any(f["name"].startswith(("mlt_s_", "mlt_o_")) for f in part["files"]):
+    if mdb.has_hq_file(part) or any(f["name"].startswith(("mlt_s_", "mlt_o_")) and not mdb.is_capture_file(f)
+                                    and not f.get("removed_at") for f in part["files"]):
         raise RuntimeError("unit %s already has an mlt_s/mlt_o or HLS file" % row["part_uid"])
     for k in ("staging", "o_staging"):
         if not os.path.exists(row[k]):
@@ -364,8 +365,11 @@ def check_hls(url, n_langs):
     pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0",
                          tmp], capture_output=True, text=True).stdout
     os.remove(tmp)
-    ok = "RESOLUTION=1920x1080" in m and m.count("TYPE=AUDIO") == n_langs and "h264,1920,1080" in pr
-    return ok, "audio tracks %d/%d, segment %s" % (m.count("TYPE=AUDIO"), n_langs, " ".join(pr.split()))
+    na = m.count("TYPE=AUDIO")
+    # one language: no separate audio renditions, the audio is in the video segments (2010-09-17 cnejxxB5)
+    audio_ok = na == n_langs or (n_langs == 1 and na == 0 and "aac" in pr.split())
+    ok = "RESOLUTION=1920x1080" in m and audio_ok and "h264,1920,1080" in pr
+    return ok, "audio tracks %d/%d, segment %s" % (na, n_langs, " ".join(pr.split()))
 
 
 def cleanup_staging(row):

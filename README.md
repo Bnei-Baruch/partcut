@@ -21,6 +21,9 @@ For every part it produces two files:
 ./parts.sh fix-order --year 2010 --month 8 --execute # write to MDB
 ```
 
+One lesson on demand (e.g. for playout) while the chain runs: the HTTP endpoint `./parts.sh api` —
+`POST /lesson {"ref": "<kabbalahmedia link or uid>"}`, `GET /jobs/<id>`. See [docs/api.md](docs/api.md).
+
 Fixes for published parts: `rebuild-o --uids … --force [--video-only|--audio-only]`, then
 `register --uids … --replace-o --execute`; a part re-cut with corrected languages: mark `recut` in the state,
 `cut --dates …`, then `register --uids … --replace-both --execute`.
