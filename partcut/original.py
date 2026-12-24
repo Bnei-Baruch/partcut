@@ -141,9 +141,10 @@ def motion_signature(path, start, length, fps=25):
     return np.abs(np.diff(f, axis=0)).mean(axis=(1, 2))
 
 
-def sync_frames(a_path, b_path, start, length=60):
-    """Frame lag of b relative to a (at 25 fps) from motion signatures; (lag, corr)."""
-    a, b = motion_signature(a_path, start, length), motion_signature(b_path, start, length)
+def sync_frames(a_path, b_path, start, length=60, b_shift=0.0):
+    """Frame lag of b relative to a (at 25 fps) from motion signatures; (lag, corr).
+    b_shift: b's timeline starts b_shift s later than a's (a's time t = b's time t - b_shift)."""
+    a, b = motion_signature(a_path, start, length), motion_signature(b_path, start - b_shift, length)
     n = min(len(a), len(b))
     a, b = a[:n] - a[:n].mean(), b[:n] - b[:n].mean()
     best = (0, -1.0)
@@ -222,7 +223,16 @@ def start_frame(row, orig, start, at=(0.0, 0)):
     return coarse, best[0] - k - at[1], round(best[1], 3)
 
 
-def _encode_cmd(orig, coarse, nskip, duration, out, segs=None):
+def head_trim_frames(row):
+    """user 2026-12-11: the HQ file must not start before the MDB file. mlt_s is stream-copied from the keyframe
+    at or before the part's start (GOP 1 s: 0-1 s early, row['lead']); mlt_o is re-encoded anyway, so it drops
+    those frames and starts on the MDB start. Published parts keep their timeline ("leave the published ones")."""
+    if row.get("registered"):
+        return 0
+    return max(0, int(round((row.get("lead") or 0.0) * 25)))
+
+
+def _encode_cmd(orig, coarse, nskip, duration, out, segs=None, skip=0):
     """nskip < 0: the part starts before the original's first frame (the converted full lesson repeats
     the first frame there) -> pad with that many copies of the first frame.
     segs (censored parts): recording frames [(a, b)] kept; taken from the same decode by frame count
@@ -270,6 +280,8 @@ def _encode_cmd(orig, coarse, nskip, duration, out, segs=None):
         pre = "trim=start_frame=%d,setpts=PTS-STARTPTS" % nskip if nskip >= 0 else \
               "setpts=PTS-STARTPTS,tpad=start=%d:start_mode=clone" % -nskip
         head = "[0:v:0]" + pre
+    if skip > 0:                                        # head trim (head_trim_frames), after splices/stitching
+        head += ",trim=start_frame=%d,setpts=PTS-STARTPTS" % skip
     return ["nice", "-n", "10", "ffmpeg", "-nostdin", "-v", "error", "-y",
             "-init_hw_device", "qsv=hw", "-filter_hw_device", "hw",
             "-ss", "%.3f" % coarse, "-i", orig] + extra_in + [
@@ -322,6 +334,7 @@ def rebuild_o_video_from(row, src):
         raise RuntimeError("video from %s not in sync with mlt_s: %s" % (os.path.basename(src), checks))
     os.replace(mux, o)
     os.remove(vid)
+    row["o_head_trim"] = row.pop("_head_trim_pending", 0.0)
     from . import cut
     row.update(o_video="mdb", o_quality=prof["quality"], o_qualities=prof["qualities"], o_size_px=prof["size"],
                o_video_sync=checks, o_size=os.path.getsize(o), o_sha1=cut.sha1(o), o_duration=round(audio.duration(o), 3))
@@ -422,6 +435,7 @@ def rebuild_o_video(row):
         raise RuntimeError("video from original not in sync with mlt_s: %s" % checks)
     os.replace(mux, o)
     os.remove(vid)
+    row["o_head_trim"] = row.pop("_head_trim_pending", 0.0)
     from . import cut
     row.update(o_video="original", o_quality=prof["quality"], o_qualities=prof["qualities"], o_size_px=prof["size"], original=tl["original"], original_offset=tl["offset"], o_video_sync=checks,
                o_size=os.path.getsize(o), o_sha1=cut.sha1(o), o_duration=round(audio.duration(o), 3))
@@ -429,17 +443,40 @@ def rebuild_o_video(row):
              tl["offset"], checks)
 
 
+def trimmed_audio_args(path, trim):
+    """ffmpeg args to cut `trim` s off the head of every audio track of `path` (the 2nd input): (input args,
+    codec args). Re-encoded, not copied: a copied AAC cut by -ss keeps the cut samples behind an edit list, which
+    ffmpeg honours but the HLS packaging does not - the audio then plays `trim` s late (2026-12-12, 2zri8fOu
+    0.76 s)."""
+    if trim <= 0.001:
+        return [], []
+    st = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                                    "stream=channels", "-of", "json", path],
+                                   capture_output=True, text=True, check=True).stdout)["streams"]
+    codec = ["-c:a", "aac"]
+    for k, x in enumerate(st):
+        codec += ["-b:a:%d" % k, "128k" if (x.get("channels") or 1) == 1 else "192k"]
+    return ["-ss", "%.3f" % trim], codec
+
+
 def _encode_and_check(row, tl, coarse, nskip2, segs, vid, mux, o, prof):
     """encode the video from the original, mux it with the part's audio, sync-check against mlt_s.
     -> (checks, raw): checks after one retry window per point, raw = the first window of each point"""
-    cmd = _encode_cmd(tl["original"], coarse, nskip2, row["cut_duration"], vid, segs)
+    skip = head_trim_frames(row) if tl.get("original") and row.get("o_video_source") is None else 0
+    shift = skip / 25.0
+    # the audio in `o` may already be trimmed (a video-only rebuild of a built mlt_o)
+    a_trim = shift - (row.get("o_head_trim") or 0.0)
+    if a_trim < -0.001:
+        raise RuntimeError("mlt_o audio trimmed %.3f s, more than the head trim %.3f s" % (row.get("o_head_trim"), shift))
+    cmd = _encode_cmd(tl["original"], coarse, nskip2, row["cut_duration"] - shift, vid, segs, skip=skip)
     subprocess.run(cmd, check=True, env=dict(os.environ, LIBVA_MESSAGING_LEVEL="0"))
     meta = ["-metadata:s:v:0", "language=" + prof["tag"], "-metadata:s:v:0", "handler_name=" + prof["handler"],
             "-metadata:s:v:1", "language=nhd", "-metadata:s:v:1", "handler_name=360p",
             "-metadata", "network=Bnei Baruch",
             "-metadata", "comment=" + (row.get("sid") or config.CUT_MARKER)]
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", vid, "-i", o, "-map", "0:v:0", "-map", "0:v:1", "-map", "1:a",
-                    "-c", "copy", "-map_metadata", "1"] + meta + ["-movflags", "+faststart", mux], check=True)
+    a_ss, a_codec = trimmed_audio_args(o, a_trim)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", vid] + a_ss + ["-i", o, "-map", "0:v:0", "-map", "0:v:1", "-map", "1:a",
+                    "-c", "copy"] + a_codec + ["-map_metadata", "1"] + meta + ["-movflags", "+faststart", mux], check=True)
     # picture must line up with the part's mlt_s (same audio there) - check twice
     at = [5.0, max(5.0, row["cut_duration"] - 70)]
     if segs:                                # and on both sides of every splice
@@ -451,13 +488,14 @@ def _encode_and_check(row, tl, coarse, nskip2, segs, vid, mux, o, prof):
     at = [t for t in at if t < dur - 5]                 # a stitched tail can end right after the splice
     checks, raw = [], []
     for t in at:
-        c = sync_frames(row["staging"], mux, t, length=min(60, dur - t))
+        c = sync_frames(row["staging"], mux, t, length=min(60, dur - t), b_shift=shift)
         raw.append(c)
         if abs(c[0]) > 1 or c[1] < 0.6:                 # a still picture has no motion to compare: one more window
             t2 = t - 90 if t - 90 >= 5 else t + 90
             if t2 < dur - 5:
-                c2 = sync_frames(row["staging"], mux, t2, length=min(60, dur - t2))
+                c2 = sync_frames(row["staging"], mux, t2, length=min(60, dur - t2), b_shift=shift)
                 log.info("  %s: sync at %.1f s %s -> retried at %.1f s %s", row["part_uid"], t, c, t2, c2)
                 c = max(c, c2, key=lambda x: (abs(x[0]) <= 1, x[1]))
         checks.append(c)
+    row["_head_trim_pending"] = shift
     return checks, raw

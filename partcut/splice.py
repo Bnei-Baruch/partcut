@@ -21,6 +21,9 @@ from . import audio, config, cut
 log = logging.getLogger("partcut.splice")
 FPS = 25
 SR = 8000
+# smallest jump of the offset taken as a cut-out: one frame. Was 0.1 s - 2011-01-03 IZF02ID0 has a 0.087 s
+# (2-frame) cut-out between two big ones; ignored, everything after it was 0.1 s late and the part failed check
+MIN_JUMP = 0.035
 
 
 def _off(row, t, guess, fstream):
@@ -71,7 +74,7 @@ def _densify(row, m, fstream, min_gap=12.0):
     m, i = list(m), 0
     while i < len(m) - 1:
         (ta, oa), (tb, ob) = m[i], m[i + 1]
-        if abs(ob - oa) < 0.1 or tb - ta <= min_gap:
+        if abs(ob - oa) < MIN_JUMP or tb - ta <= min_gap:
             i += 1
             continue
         tm = round((ta + tb) / 2, 3)
@@ -129,6 +132,19 @@ def _refine(row, t1, t2, off1, off2, fstream):
                            % (t1, t2, last1, first2, off1, off2))
     a = t1 + (last1 * hop + win) / SR         # content up to here is on off1
     b = t1 + first2 * hop / SR                # content from here is on off2
+    # where the content fits off1 before and off2 after best, over the whole window: a single stray late match
+    # on off1 (a repeated sound) must not drag the switch along (2011-01-03 IZF02ID0: stray off1 window at
+    # 1569.3 s, real switch 1561.9 s - the cut-out was placed 7 s late)
+    v1 = np.array([0.0 if c is None else c for c in c1])
+    v2 = np.array([0.0 if c is None else c for c in c2])
+    n = min(len(v1), len(v2))
+    gain = np.concatenate([[0.0], np.cumsum(v1[:n] - v2[:n])])
+    kbest = int(np.argmax(gain))
+    t_fit = round(t1 + (kbest * hop + win / 2) / SR, 3)
+    if abs(t_fit - (a + b) / 2) > 0.3 and b < a + 0.3:
+        log.info("  %s: switch %.2f-%.2f s is not where the content fits best (%.2f s) - stray match, using %.2f s",
+                 row["part_uid"], a, b, t_fit, t_fit)
+        return t_fit, round(a, 3), round(b, 3)
     # a hard cut makes the 0.2 s windows straddling it correlate on both sides, so a and b may overlap by
     # up to one window (seen 0.12-0.14 s on the 2010-09 Shabbat/holiday parts)
     if b < a - win / SR - 0.05:
@@ -169,12 +185,14 @@ def splices(row):
     m = offset_map(row)
     out = []
     for (ta, oa), (tb, ob) in zip(m, m[1:]):
-        if abs(ob - oa) < 0.1:
+        if abs(ob - oa) < MIN_JUMP:
             continue
-        if ob < oa:
+        if ob < oa - 0.1:
             raise RuntimeError("part %.0f-%.0f s: offset goes back %.1f s (repeated content, not a cut-out)" % (ta, tb, oa - ob))
         o1, _ = _off(row, ta, oa, fstream)
         o2, _ = _off(row, tb, ob, fstream)
+        if (o2 or ob) - (o1 or oa) < MIN_JUMP:
+            continue                          # measurement noise / a few ms back: not a cut-out
         t, a, b = _refine(row, ta, tb, o1 or oa, o2 or ob, fstream)
         out.append({"part_t": t, "off1": o1 or oa, "off2": o2 or ob, "removed": round((o2 or ob) - (o1 or oa), 3),
                     "between": [a, b]})

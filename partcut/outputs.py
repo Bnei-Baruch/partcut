@@ -8,6 +8,7 @@
       heb first (nginx-vod makes the first audio track the default), then languages alphabetically
 """
 import re
+import json
 import logging
 import os
 import subprocess
@@ -102,12 +103,31 @@ def _add_files(row, o_path, adds, offset):
     """Append MDB translation files [(lang, path)] to o_path (aligned by offset), then re-sort heb-first/A-Z."""
     have = langs.cut_langs(o_path)
     n_audio = len(have)
+    # rendered on our timeline (mlt_s = same timeline): where the file has nothing, the recording's own track of
+    # that language is stitched in, else the Hebrew (user 2026-12-20: Hebrew synced to the video, not silence)
+    own = {l: i for i, l in langs.cut_langs(row["staging"]).items()}
+    heb = langs.heb_fill(row["staging"])
+    rendered = []
+    for lang, path in adds:
+        if path.endswith(".flac") and os.path.basename(path).startswith("placed_"):   # place_translation did it
+            rendered.append((lang, path))
+            continue
+        fill = (row["staging"], own[lang]) if lang in own else heb
+        rp, _, gaps = langs.place_on_cut(row, path, offset, fill, "o_" + lang)
+        if gaps:
+            log.info("  %s: %s filled with %s at %s", row["part_uid"], lang, "its own track" if lang in own else "Hebrew",
+                     ", ".join("%.1f-%.1f" % g for g in gaps))
+        rendered.append((lang, rp))
+    adds, offset = rendered, 0.0
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", o_path]
     for _, path in adds:
-        cmd += ["-itsoffset", "%.3f" % offset, "-i", path]
+        cmd += ["-i", path]
     cmd += ["-map", "0"] + sum([["-map", "%d:a:0" % (k + 1)] for k in range(len(adds))], []) + ["-c", "copy"]
     for k, (lang, _) in enumerate(adds):
         a = n_audio + k
+        sh = langs.shift_filter(offset)             # offset inside the samples: the track starts at 0
+        if sh:
+            cmd += ["-filter:a:%d" % a, sh]
         cmd += ["-c:a:%d" % a, "aac", "-b:a:%d" % a, "128k", "-ac:a:%d" % a, "1", "-ar:a:%d" % a, "48000",
                 "-metadata:s:a:%d" % a, "language=%s" % lang, "-metadata:s:a:%d" % a, "handler_name=%s" % lang]
     tmp = o_path + ".add.mp4"
@@ -148,11 +168,52 @@ def o_audio(row, part, o_path):
     repl = [l for l, (a, _) in dec.items() if a == "replace"]
     if repl:
         trans = langs.unit_translations(part)
-        _add_files(row, o_path, [(l, langs.fetch(trans[l])) for l in repl], row.get("track_offset") or 0.0)
+        from . import sources
+        if sources.other_feed(row.get("full")):
+            # camera-sound part: each booth's MDB file placed on its own (langs.place_translation)
+            by_off, placed = {}, {}
+            own = {l: i for i, l in have.items()}           # the recording's own track: stitched where the file has nothing
+            for l in repl:
+                fill = (row["staging"], own[l]) if l in own else langs.heb_fill(row["staging"])
+                path, off, how, _ = langs.place_translation(row, part, l, trans[l], row.get("track_offset") or 0.0,
+                                                            fill=fill)
+                if path is None:
+                    log.warning("  %s: %s not placed: %s", row["part_uid"], l, how)
+                    continue
+                by_off.setdefault(off, []).append((l, path))
+                placed[l] = {"offset": off, "how": how}
+                log.info("  %s: %s %+.2f s - %s", row["part_uid"], l, off, how)
+            row["track_placement"] = placed
+            for off, adds in by_off.items():
+                _add_files(row, o_path, adds, off)
+        else:
+            _add_files(row, o_path, [(l, langs.fetch(trans[l])) for l in repl], row.get("track_offset") or 0.0)
+    _zero_starts(o_path)
     if row.get("sid"):
         _set_comment(o_path, row["sid"])
     final = [l for _, l in sorted(langs.cut_langs(o_path).items())]
     return [MDB_LANG.get(l, l) for l in final]
+
+
+def _zero_starts(path):
+    """audio tracks starting after 0 (offset kept only as a start time, e.g. languages added with -itsoffset
+    before 2026-12-12) get that offset as real silence, so every track starts at 0"""
+    st = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                                    "stream=index,start_time,channels", "-of", "json", path],
+                                   capture_output=True, text=True, check=True).stdout)["streams"]
+    late = {k: (float(x.get("start_time") or 0), x.get("channels") or 1) for k, x in enumerate(st)
+            if float(x.get("start_time") or 0) > 0.02}
+    if not late:
+        return
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path, "-map", "0", "-c", "copy"]
+    for k, (t0, ch) in late.items():
+        cmd += ["-filter:a:%d" % k, "aresample=async=1:first_pts=0", "-c:a:%d" % k, "aac", "-b:a:%d" % k,
+                "128k" if ch == 1 else "192k"]
+    tmp = path + ".zero.mp4"
+    subprocess.run(cmd + ["-map_metadata", "0", "-movflags", "+faststart", tmp], check=True)
+    os.replace(tmp, path)
+    log.info("  %s: audio tracks %s started late (%s) - silence put in front", os.path.basename(path),
+             sorted(late), ["%.3f" % v[0] for v in late.values()])
 
 
 def rebuild_o_audio(row):
@@ -162,8 +223,11 @@ def rebuild_o_audio(row):
     tmp = o + ".audio.mp4"
     langs_mdb = o_audio(row, part, tmp)
     out = o + ".new.mp4"
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", o, "-i", tmp, "-map", "0:v", "-map", "1:a",
-                    "-c", "copy", "-map_metadata", "0", "-movflags", "+faststart", out], check=True)
+    trim = row.get("o_head_trim") or 0.0              # mlt_o video starts that much after mlt_s
+    from . import original
+    a_ss, a_codec = original.trimmed_audio_args(tmp, trim)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", o] + a_ss + ["-i", tmp, "-map", "0:v", "-map", "1:a",
+                    "-c", "copy"] + a_codec + ["-map_metadata", "0", "-movflags", "+faststart", out], check=True)
     os.replace(out, o)
     os.remove(tmp)
     row.update(o_size=os.path.getsize(o), o_sha1=cut.sha1(o), o_duration=round(audio.duration(o), 3),
@@ -174,6 +238,7 @@ def rebuild_o(row):
     """Rebuild mlt_o from the staged mlt_s: track classification + video from the original."""
     part = {"files": mdb._get("/content_units/%d/files/" % row["part_id"]) or []}
     langs_mdb = o_audio(row, part, row["o_staging"])
+    row["o_head_trim"] = 0.0                            # fresh audio on the mlt_s timeline
     from . import original
     original.rebuild_o_video(row)
     row.update(o_size=os.path.getsize(row["o_staging"]), o_sha1=cut.sha1(row["o_staging"]),
@@ -191,6 +256,7 @@ def build(row, part):
     os.makedirs(os.path.dirname(o_path), exist_ok=True)
     row["o_staging"] = o_path
     langs_mdb = o_audio(row, part, o_path)
+    row["o_head_trim"] = 0.0                            # fresh audio on the mlt_s timeline
     from . import original
     original.rebuild_o_video(row)
     row.update(

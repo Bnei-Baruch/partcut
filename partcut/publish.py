@@ -21,7 +21,7 @@ import time
 
 import requests
 
-from . import audio, config, cut, mdb, outputs
+from . import audio, checks, config, cut, mdb, outputs
 
 log = logging.getLogger("partcut.publish")
 
@@ -134,6 +134,15 @@ def show(p, row):
     return "\n".join(out)
 
 
+
+def gate(*paths):
+    """right before publishing: late-starting audio becomes real silence, then every track must be sound
+    (checks.staged_problems) - raises otherwise"""
+    for pth in paths:
+        outputs._zero_starts(pth)
+    checks.require_clean(*paths)
+
+
 def register(row, dry_run=True):
     """Run (or print) the whole step 2 for one verified row. Returns a result dict."""
     if not dry_run:
@@ -146,6 +155,12 @@ def register(row, dry_run=True):
         if not os.path.exists(row[k]):
             raise RuntimeError("missing staged file %s" % row[k])
 
+    if dry_run:
+        bad = [p for k in ("staging", "o_staging") for p in checks.staged_problems(row[k])]
+        if bad:
+            print("!! would fix/refuse: %s" % "; ".join(bad))
+    else:
+        gate(row["staging"], row["o_staging"])
     sid = row.get("sid") or "s%d" % int(time.time())
     if dry_run:
         s_meta = dict(sha1="<sha1 after retag>", size=row["size"], duration=row["cut_duration"], created_at=int(time.time()))
@@ -235,6 +250,8 @@ def replace_o(row, dry_run=True):
     y, m, d = mdb.real_date(row).split("-")
     o_name = row["o_name"] + ".mp4"
     old = mdb._get("/files/%d/" % reg["mlt_o"]["id"])
+    if not dry_run:
+        gate(row["o_staging"])
     o_meta = _meta(row["o_staging"])
     if o_meta["sha1"] == old["sha1"]:
         raise RuntimeError("staged mlt_o is identical to the published one; rebuild it first")
@@ -348,7 +365,40 @@ def fetch_o(path, dest):
     return dest
 
 
-def check_hls(url, n_langs):
+def src_master(row):
+    """HLS master of the published mlt_s on the older HLS host (path under SOURCES), or None"""
+    reg = row.get("registered") or {}
+    s = reg.get("mlt_s")
+    p = s.get("path") if isinstance(s, dict) else s
+    root = config.SOURCES.rstrip("/") + "/"
+    if not p or not p.startswith(root):
+        return None
+    return "%s/%s/master.m3u8" % (config.HLS_BASE.rstrip("/"), p[len(root):])
+
+
+def check_hls(url, n_langs, row=None):
+    """Fresh-token master playlist + one decoded video segment + the first segment of every audio rendition
+    (2026-12-20), for mlt_o and - given the row - for mlt_s on the older HLS host. -> (ok, detail)"""
+    ok, detail = _check_hls_o(url, n_langs)
+    probs = []
+    try:
+        path = url.replace("https://files.kab.sh/hls/", "").replace(",.urlset/master.m3u8", "")
+        import random
+        _, p = checks.hls_audio_problems("https://files.kab.sh/hls/c%d/%s/master.m3u8"
+                                         % (random.randint(1, 10 ** 9), path))
+        probs += ["o " + x for x in p]
+        su = src_master(row) if row else None
+        if su:
+            _, p = checks.hls_audio_problems(su)
+            probs += ["s " + x for x in p]
+    except requests.RequestException as e:
+        probs.append("audio check request failed: %s" % e)
+    if probs:
+        ok, detail = False, detail + "; AUDIO: " + "; ".join(probs)
+    return ok, detail
+
+
+def _check_hls_o(url, n_langs):
     """Fresh-token master playlist + one decoded segment. -> (ok, detail)"""
     import random
     path = url.replace("https://files.kab.sh/hls/", "").replace(",.urlset/master.m3u8", "")
@@ -360,7 +410,7 @@ def check_hls(url, n_langs):
         data = requests.get(seg, timeout=60).content if seg else b""
     except requests.RequestException as e:
         return False, "HLS request failed: %s" % e
-    tmp = "/tmp/partcut_seg_%d.ts" % os.getpid()
+    tmp = "/tmp/partcut_seg_%d_%d.ts" % (os.getpid(), __import__("threading").get_ident())
     open(tmp, "wb").write(data)
     pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0",
                          tmp], capture_output=True, text=True).stdout
@@ -401,6 +451,7 @@ def replace_both(row, dry_run=True):
         s_meta = dict(sha1="<after retag>", size=row["size"], duration=row["cut_duration"], created_at=0)
         o_meta = dict(sha1="<after retag>", size=row["o_size"], duration=row["o_duration"], created_at=0)
     else:
+        gate(row["staging"], row["o_staging"])
         for k in ("staging", "o_staging"):
             _retag(row[k], sid, title=os.path.splitext(os.path.basename(row[k]))[0])
         s_meta, o_meta = _meta(row["staging"]), _meta(row["o_staging"])

@@ -168,7 +168,10 @@ def classify(row, part, original_language=None):
         frac, first = d["translated"], d["first"]
         start_limit = max(300.0, 0.10 * dur)
         where = "%d%% translated%s" % (round(100 * frac), "" if first is None else ", from %s" % _mmss(first))
-        if frac >= 0.02 and first is not None and first > start_limit and frac < 0.10:
+        # silent in the recording, sound only in an MDB stretch stitched in (2011-01-30 5x6yhz37: 140 s tail from
+        # the MDB video, which has heb/eng/fre/spa -> "2% translated, from 92:40"): replaced by the MDB file below
+        if frac >= 0.02 and first is not None and first > start_limit and frac < 0.10 and \
+                not (i in silent_tr and l in trans):
             decisions[l] = ("drop", "partial translation not from the start (%s)" % where)
             continue
         is_copy = frac < 0.02 or i in silent_tr

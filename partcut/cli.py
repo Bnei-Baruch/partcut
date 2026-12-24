@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import sys
 import time
 
-from . import amatch, audio, config, cut, langs, lessons, mdb, outputs, sources
+from . import amatch, audio, checks, config, cut, langs, lessons, mdb, outputs, sources
 import subprocess
 
 log = logging.getLogger("partcut")
@@ -94,9 +94,16 @@ def full_lessons(date, state=None):
     for p in sorted(glob.glob(os.path.join(config.SOURCES, y, m, d, "*_s_*.mp4"))):   # mlt_s_, heb_s_, ...
         if os.path.basename(p)[:-4] in ours:
             continue
+        checks.wait_settled(p)                  # a conversion may still be on its way here
         tags = audio.probe(p)["format"].get("tags") or {}
-        if tags.get("comment") != config.CUT_MARKER:
-            out.append(p)
+        if tags.get("comment") == config.CUT_MARKER:
+            continue
+        try:
+            if checks.short_full(p):            # a conversion that stopped early (2011-10-14) is not cut from
+                continue
+        except Exception:
+            log.exception("length check of %s failed", os.path.basename(p))
+        out.append(p)
     return out
 
 
@@ -1327,6 +1334,69 @@ def cmd_fix_duration(args, run):
              "changed" if args.execute else "to change")
 
 
+def cmd_fix_late(args, run):
+    """Published parts with a translation track starting late (fixlate.py): Hebrew filled in front of it in mlt_s
+    and mlt_o, both replaced in MDB, HLS checked. One at a time; stops at the first failure. Dry-run unless --execute."""
+    from . import fixlate, publish
+    uids = [u.strip() for u in ([l.split()[0] for l in open(args.file) if l.strip()] if args.file else args.uids.split(",")) if u.strip()]
+    state = load_state()
+    fixed = 0
+    for n, uid in enumerate(uids, 1):
+        row = state.get(uid)
+        if not row or not row.get("registered"):
+            log.error("%s: not a published part - stopped", uid)
+            return False
+        reg = row["registered"]
+        if row.get("late_fixed"):
+            log.info("[%d/%d] %s: already fixed %s", n, len(uids), uid, row["late_fixed"]["at"])
+            continue
+        s_late = fixlate.late_tracks(reg["mlt_s"]["path"])
+        if not args.execute:
+            log.info("[%d/%d] %s: would fix mlt_s %s (+ mlt_o)", n, len(uids), uid,
+                     [(l, round(o, 2)) for _, l, o, _ in s_late])
+            continue
+        try:
+            for k in ("staging", "o_staging"):
+                os.makedirs(os.path.dirname(row[k]), exist_ok=True)
+            o_pub = publish.fetch_o(reg["mlt_o"]["path"], row["o_staging"] + ".pub.mp4")
+            done_o = fixlate.fix_file(o_pub, row["o_staging"], uid, "o")
+            if o_pub.endswith(".pub.mp4"):
+                os.remove(o_pub)
+            if s_late:
+                done_s = fixlate.fix_file(reg["mlt_s"]["path"], row["staging"], uid, "s")
+                if not done_o:                  # republishing mlt_o unchanged is refused (same sha1)
+                    raise RuntimeError("mlt_o has no late track although mlt_s has %s" % done_s)
+                res = publish.replace_both(row, dry_run=False)
+            elif done_o:                        # only mlt_o is late (2014-05-13 Q8m2RDuf)
+                done_s = []
+                res = publish.replace_o(row, dry_run=False)
+            else:
+                log.info("[%d/%d] %s: no late track in mlt_s or mlt_o - skipped", n, len(uids), uid)
+                continue
+        except Exception as e:
+            log.exception("[%d/%d] %s: fix failed - stopped", n, len(uids), uid)
+            row["late_fix_error"] = str(e)[:300]
+            save_state(state)
+            return False
+        row["registered"] = res
+        row.pop("late_fix_error", None)
+        row["late_fixed"] = {"s": done_s, "o": done_o, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        save_state(state)
+        ok, detail = publish.check_hls(res["publish_url"], len(row.get("languages") or []), row)
+        row["hls_check"] = {"ok": ok, "detail": detail, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if ok:
+            publish.cleanup_staging(row)
+        save_state(state)
+        log.info("[%d/%d] %s fixed %s | HLS %s %s", n, len(uids), uid, [(l, o) for l, o, _ in done_s],
+                 "OK" if ok else "CHECK", detail)
+        if not ok:
+            log.error("%s: HLS check failed after the fix - stopped", uid)
+            return False
+        fixed += 1
+    log.info("fix-late: %d part(s) fixed", fixed)
+    return True
+
+
 def cmd_rename_date(args, run):
     """Published parts whose file names carry another date than their own: republish under the right name
     (replace-both with restaged copies of the published files). Dry-run unless --execute."""
@@ -1364,7 +1434,7 @@ def cmd_rename_date(args, run):
             continue
         row["registered"] = res
         row.setdefault("renamed", []).append({"from": old["o_name"], "to": new_o, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-        ok, detail = publish.check_hls(res["publish_url"], len(row.get("languages") or []))
+        ok, detail = publish.check_hls(res["publish_url"], len(row.get("languages") or []), row)
         row["hls_check"] = {"ok": ok, "detail": detail, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
         # the old names: MDB no longer has them (replaced) - remove the local files and the copy on stp
         for pth in (old["s_path"], old["o_path"]):
@@ -1541,6 +1611,19 @@ def write_exceptions(tag):
         fl = [f for f in (r.get("pipeline") or {}).get("rules", []) if f.startswith(("listen", "lang-check-failed"))]
         lines.append("  %s %s %-10s %-45s %s %s" % (r["date"], r["part_uid"], r.get("status"),
                                                    (r.get("title") or r.get("media_name") or "")[:45], why[:160], " ".join(fl)))
+    # published, but the HLS check after publishing failed (e.g. an audio rendition whose first segment is empty)
+    bad = sorted((r for r in state.values() if (r.get("date") or "")[:7] == tag and r.get("registered")
+                  and (r.get("hls_check") or {}).get("ok") is False), key=lambda r: r["date"])
+    if bad:
+        lines.append("== published, HLS check failed (%d)" % len(bad))
+        for r in bad:
+            lines.append("  %s %s %s" % (r["date"], r["part_uid"], r["hls_check"].get("detail", "")[:200]))
+    short = os.path.join(config.REPORTS, "short_fulls.txt")
+    if os.path.exists(short):
+        sl = sorted({l.split("\t")[1] for l in open(short) if "_%s-" % tag in l})
+        if sl:
+            lines.append("== full lessons shorter than their original - not used, reconvert (%d)" % len(sl))
+            lines += ["  " + os.path.basename(x) for x in sl]
     # recordings with long spans no MDB part covers (content never published as a part, or a part not found)
     recs = {}
     for r in state.values():
@@ -1637,7 +1720,7 @@ def cmd_register(args, run):
                     if args.execute:
                         row["registered"] = res
                         save_state(state)
-                        ok, detail = publish.check_hls(res["publish_url"], len(row.get("languages") or []))
+                        ok, detail = publish.check_hls(res["publish_url"], len(row.get("languages") or []), row)
                         row["hls_check"] = {"ok": ok, "detail": detail}
                         save_state(state)
                         log.info("%s: mlt_s+mlt_o replaced | HLS %s %s", uid, "OK" if ok else "CHECK", detail)
@@ -1680,7 +1763,7 @@ def cmd_register(args, run):
         if args.execute:
             row["sid"], row["registered"] = res["sid"], res
             row.pop("register_error", None)
-            ok, detail = publish.check_hls(res["publish_url"], len(row.get("languages") or []))
+            ok, detail = publish.check_hls(res["publish_url"], len(row.get("languages") or []), row)
             row["hls_check"] = {"ok": ok, "detail": detail, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
             if ok and not args.keep_staging:
                 publish.cleanup_staging(row)
@@ -1786,6 +1869,10 @@ def main():
     nv.add_argument("--month", type=int)
     nv.add_argument("--execute", action="store_true")
     sub.add_parser("api", help="on-demand lesson endpoint (POST /lesson, GET /jobs/<id>) next to the month chain")
+    fl = sub.add_parser("fix-late", help="published parts with a late-starting translation: Hebrew in front, replace both (dry-run unless --execute)")
+    fl.add_argument("--uids")
+    fl.add_argument("--file", help="file with part uids (first word of each line)")
+    fl.add_argument("--execute", action="store_true")
     au = sub.add_parser("auto", help="unattended month(s): run, publish what passed, collections, exceptions list")
     au.add_argument("--year", type=int, required=True)
     au.add_argument("--month", type=int)
@@ -1818,7 +1905,7 @@ def main():
         from . import api
         return api.serve()
     res = {"cut": cmd_cut, "convert": cmd_convert, "register": cmd_register, "rebuild-o": cmd_rebuild_o, "lesson-map": cmd_lesson_map, "run": cmd_run,
-     "fix-order": cmd_fix_order, "fix-duration": cmd_fix_duration, "rename-date": cmd_rename_date, "lesson-collection": cmd_lesson_collection, "censored": cmd_censored, "norav-virtual": cmd_norav_virtual, "collections": cmd_collections, "auto": cmd_auto, "from-mdb": cmd_from_mdb}[args.cmd](args, run)
+     "fix-order": cmd_fix_order, "fix-duration": cmd_fix_duration, "rename-date": cmd_rename_date, "fix-late": cmd_fix_late, "lesson-collection": cmd_lesson_collection, "censored": cmd_censored, "norav-virtual": cmd_norav_virtual, "collections": cmd_collections, "auto": cmd_auto, "from-mdb": cmd_from_mdb}[args.cmd](args, run)
     if res is False:                    # a command that reports failure (auto, collections) -> non-zero exit
         sys.exit(1)
 
