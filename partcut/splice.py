@@ -64,7 +64,37 @@ def offset_map(row, step=30.0):
             out.append((t, o))
             guess = o
         t += step
+    end = _tail_point(row, out, fstream) if out and pdur - out[-1][0] > step + 12 else None
+    if end:
+        out.append(end)
     return _densify(row, out, fstream)
+
+
+TAIL_L, TAIL_PEAK, TAIL_RATIO = 2.0, 0.8, 1.5
+
+
+def _tail_point(row, m, fstream):
+    """The map ends long before the part does: are the part's last seconds in the recording, right after the last
+    mapped point? 2012-03-14 yF0spr7M: 79 s of quiet class the recording lacks, then only 2.5 s of closing sound,
+    too short for the 10 s needles. Searched only between the last mapped place and where the part would end
+    without a gap; needs a peak that stands out from every other place there. -> (t, offset) or None"""
+    pdur, (t0, o0) = row["part_duration"], m[-1]
+    t = pdur - TAIL_L - 0.1
+    x = audio.pcm(row["media_path"], t, TAIL_L, SR)
+    f = audio.pcm(row["full"], t0 + o0, pdur - t0, SR, fstream)
+    n = len(x)
+    if n < SR * TAIL_L * 0.9 or len(f) <= n or float((x ** 2).mean() ** 0.5) < 0.01:
+        return None
+    k = 1 << int(np.ceil(np.log2(len(f) + n)))
+    c = np.fft.irfft(np.fft.rfft(f, k) * np.conj(np.fft.rfft(x, k)), k)[:len(f) - n + 1]
+    cs = np.concatenate([[0.0], np.cumsum(f.astype(np.float64) ** 2)])
+    c = c / (np.sqrt(np.maximum(cs[n:] - cs[:-n], 1e-9)) * np.linalg.norm(x) + 1e-9)
+    i = int(np.argmax(c))
+    rest = np.concatenate([c[:max(0, i - SR // 2)], c[i + SR // 2:]])
+    second = float(rest.max()) if len(rest) else 0.0
+    off = round(t0 + o0 + i / SR - t, 3)
+    log.info("  %s: end of the part at %.2f s: offset %.3f, peak %.2f (next best %.2f)", row["part_uid"], t, off, c[i], second)
+    return (round(t, 3), off) if c[i] >= TAIL_PEAK and c[i] >= TAIL_RATIO * second else None
 
 
 def _densify(row, m, fstream, min_gap=12.0):

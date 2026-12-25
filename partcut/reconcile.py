@@ -17,8 +17,8 @@ Which existing collection becomes a lesson's collection: the one holding most of
 already dated right, then the oldest); a lesson with none gets a new collection.
 
 Exceptions (a group of collections touched together is then left as it is and listed): two recordings of a
-day whose order can't be told, a part with no recording between parts of two different lessons, parts of one
-recording overlapping in time.
+day whose order can't be told, a part with no recording between parts of two different lessons. Parts of one
+recording overlapping in time are only noted (user 2026-12-25).
 
 After writing: MDB is read again and the plan recomputed - it must come out with nothing left to do, every
 matched part must sit in exactly one daily collection, one recording per collection, numbers 1..K per day.
@@ -151,9 +151,8 @@ def plan(state, year, month):
                 notes.append("%s: parts %s and %s overlap %.0f s - the same content published twice (fine)" % (
                     rec, a["part_uid"], b["part_uid"], a["end"] - b["start"]))
             elif b["start"] < a["end"] - OVERLAP_TOL:
-                exceptions.append({"kind": "overlap", "recording": rec, "parts": [a["part_uid"], b["part_uid"]],
-                                   "text": "parts %s and %s of %s overlap in time (%.0f s)" % (
-                                       a["part_uid"], b["part_uid"], rec, a["end"] - b["start"])})
+                notes.append("%s: parts %s and %s overlap %.0f s - left as they are in MDB (user 2026-12-25)" % (
+                    rec, a["part_uid"], b["part_uid"], a["end"] - b["start"]))
 
     # a recording filed only in other collections (special lesson, holiday, ...) is not a daily lesson in MDB:
     # left as it is (a daily collection is created only for parts that are in no collection at all)

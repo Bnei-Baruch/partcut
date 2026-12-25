@@ -237,7 +237,7 @@ def locate_part(row, part, fulls):
 
 
 def check_sequence(rows):
-    """Parts of one full lesson must be in collection order and not overlap."""
+    """Timeline of the parts of one full lesson; overlaps and a wrong collection order are noted as warnings."""
     by_full = {}
     for r in rows:
         if r.get("status") in ("ok", "review") and r.get("full"):
@@ -249,9 +249,10 @@ def check_sequence(rows):
         for r in rs:
             if prev is not None:
                 if prev["end"] - r["start"] > config.ORDER_TOLERANCE and not mdb.fine_overlap(prev, r):
-                    for x in (prev, r):
-                        x["status"] = "review"
-                        x["reason"] = (x.get("reason", "") + "; overlaps %s" % (r if x is prev else prev)["part_uid"]).strip("; ")
+                    # user 2026-12-25 (2012-03-14 yF0spr7M / cnaMTPUy): an overlap is no problem, every part stays
+                    # as it is in MDB - noted only; each part's own verification still decides
+                    for x, other in ((prev, r), (r, prev)):
+                        x.setdefault("warnings", []).append("overlaps %s" % other["part_uid"])
                 pp, rp = prev.get("position"), r.get("position")
                 if pp is not None and rp is not None and prev.get("collection") == r.get("collection") and rp < pp:
                     r.setdefault("warnings", []).append("out of collection order")
