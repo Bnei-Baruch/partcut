@@ -62,7 +62,10 @@ _STATE_LOCK = threading.Lock()
 
 def save_state(state):
     """Write the state under a file lock, merged with what is on disk: entries written by another command
-    (or worker) are kept, and a registration on disk is never lost."""
+    (or worker) are kept, and a registration on disk is never lost. What is written and what is remembered as
+    saved are the same frozen copy: a part another worker finishes during the write is left for its own save
+    (until 2026-12-25 it was remembered as saved without being written, and the next save put the old row back:
+    2012-03-28 e6ZGwI7U, 2012-03-15 AsAGithS and two more were verified but never published)."""
     with _STATE_LOCK, open(STATE + ".lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         try:
@@ -78,10 +81,17 @@ def save_state(state):
                 state[uid] = d          # not changed by this process: never write back a stale copy
             elif d.get("registered") and not state[uid].get("registered"):
                 state[uid]["registered"], state[uid]["sid"] = d["registered"], d.get("sid")
+        frozen = {u: json.loads(json.dumps(r, ensure_ascii=False)) for u, r in list(state.items())}
         with open(STATE + ".tmp", "w") as f:
-            json.dump(state, f, ensure_ascii=False, indent=1)
+            json.dump(frozen, f, ensure_ascii=False, indent=1)
         os.replace(STATE + ".tmp", STATE)
-        _SNAP[id(state)] = {u: _dump(r) for u, r in state.items()}
+        _SNAP[id(state)] = {u: _dump(r) for u, r in frozen.items()}
+
+
+def put_row(state, uid, row):
+    """a worker thread's finished row into the shared state - never in the middle of another worker's save"""
+    with _STATE_LOCK:
+        state[uid] = row
 
 
 def full_lessons(date, state=None):
@@ -872,7 +882,7 @@ def process_date(date, state, build=True):
         except Exception as e:
             log.exception("cut/verify %s failed", row["part_uid"])
             row.update(status="error", verified=False, reason=str(e)[:300])
-        state[row["part_uid"]] = row
+        put_row(state, row["part_uid"], row)
         save_state(state)
 
     with ThreadPoolExecutor(max_workers=config.ENCODE_WORKERS) as pool:
