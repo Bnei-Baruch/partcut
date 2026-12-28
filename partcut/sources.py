@@ -82,6 +82,11 @@ for _d, _ns in (("2011-01-28", (1, 2, 3)), ("2011-01-29", (4, 5, 6)), ("2011-01-
 # came from the translation-system recorder, the mpg has the camera sound - same speech, waveforms differ,
 # peak ~0.4). The HQ part takes the camera sound; matching/verification use the loudness envelope (other_feed()).
 OTHER_FEED = {converted_name(new) for old, new in RENAMED.items() if old.startswith("rus_o_rav_2011-01-")}
+# Brazil congress 2012-05-04..06: Hebrew-only recordings with the camera sound (user 2026-12-27: use it, raised)
+OTHER_FEED |= {"heb_s_rav_%s" % x for x in (
+    "2012-05-04_lesson_congress_n1", "2012-05-05_lesson_congress_n2", "2012-05-05_lesson_congress_n3",
+    "2012-05-05_lesson_congress_n4", "2012-05-05_rawmaterial_congress_sadna-2",
+    "2012-05-05_rawmaterial_congress_sadna-3", "2012-05-06_lesson_congress_n5")}
 
 
 def other_feed(path):
@@ -141,6 +146,19 @@ def originals(date):
 
 
 CONGRESS_ABROAD = __import__("re").compile(r"^mlt([a-z]{3})_o_rav_\d{4}-\d{2}-\d{2}_(lesson|rawmaterial|program)_congress_(n\d|sadna)", __import__("re").I)
+
+
+# congress lessons and workshops of the Rav with a Hebrew original (a0) in Rawmaterial (user 2026-12-27: convert these
+# too): heb_o_rav_..._lesson_congress_n1 / mlt_o_rav_..._rawmaterial_congress_sadna-1. Used only for a part found in no
+# ShiurBoker/Special original. Not here: norav, evenings, openings, presentations, and rus_o_ (a0 is Russian).
+CONGRESS_RAW = __import__("re").compile(r"^(heb|mlt)_o_rav_\d{4}-\d{2}-\d{2}_"
+                                        r"(lesson_congress_n\d+|rawmaterial_congress_(sadna|lesson)[_-]n?\d+)\.(mpg|mp4)$",
+                                        __import__("re").I)
+
+
+def convertible_congress(path):
+    """a Rawmaterial recording that may be queued for conversion (all other Rawmaterial/LT hits are report-only)"""
+    return "/Rawmaterial/" in path and bool(CONGRESS_RAW.match(os.path.basename(path)))
 
 
 def original_language(orig):
@@ -232,7 +250,7 @@ MEDIA_EXTS = (".mpg", ".mp4", ".mov", ".mxf", ".mts", ".avi", ".wmv")
 
 def other_candidates(date, hint=""):
     """Recordings of `date` in Rawmaterial/LT (incl. date-named subfolders), best name match first.
-    Report-only: these are never queued for conversion."""
+    Report-only, except the Rav's congress recordings (convertible_congress)."""
     y = date[:4]
     found = set()
     for folder in OTHER_FOLDERS:

@@ -115,6 +115,59 @@ def _mdb_spans_in_cut(row):
     return res
 
 
+def _original(row):
+    """the language of the camera sound: mltrus_s_... -> rus, heb_s_/mlt_s_... -> heb"""
+    m = __import__("re").match(r"^mlt([a-z]{3})_s_", row.get("full_name") or "")
+    return m.group(1) if m else "heb"
+
+
+# Camera sound much quieter than the MDB part's (Brazil congress 2012-05: 7 LU on average, ~20 dB in quiet
+# stretches, yet peaks at -0.4 dB) - user 2026-12-27: "raise the Hebrew from the camera, better to use it".
+# One fixed gain would clip, so: a slow gain that follows the speech level + a limiter.
+QUIET_LU = 3.0
+RAISE = "dynaudnorm=f=500:g=31:p=0.8:m=16:s=0,volume=3dB,alimiter=limit=0.84:level=false:attack=5:release=80"
+
+
+def loudness(path, stream="0:a:0"):
+    """integrated loudness (LUFS)"""
+    err = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-i", path, "-map", stream, "-af", "ebur128", "-f",
+                          "null", "-"], capture_output=True, text=True, errors="replace", check=True).stderr
+    return float(__import__("re").findall(r"I:\s+(-?[\d.]+) LUFS", err)[-1])
+
+
+def raise_level(row):
+    """raise the src/original-language tracks when they are clearly quieter than the MDB part; before the
+    translations are added, so that their spans filled from this track get the raised sound too"""
+    out, ori = row["staging"], _original(row)
+    have = langs.cut_langs(out)
+    streams = sorted(have)
+    targets = [i for i in streams if have[i] in ("src", ori)]
+    if not targets:
+        return
+    cam, ref = loudness(out, "0:%d" % targets[0]), loudness(row["media_path"])
+    if cam >= ref - QUIET_LU:
+        return
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", out, "-map", "0:v:0"]
+    for n, i in enumerate(streams):
+        cmd += ["-map", "0:%d" % i, "-metadata:s:a:%d" % n, "language=%s" % have[i]]
+        cmd += ["-filter:a:%d" % n, RAISE, "-c:a:%d" % n, "aac", "-b:a:%d" % n, "192k", "-ar:a:%d" % n, "48000"] \
+            if i in targets else ["-c:a:%d" % n, "copy"]
+    tmp = out + ".raise.mp4"
+    end = ["-c:v", "copy", "-map_metadata", "0", "-movflags", "+faststart", tmp]
+    subprocess.run(cmd + end, check=True)
+    over = loudness(tmp, "0:%d" % targets[0]) - ref
+    if over > 1.0:                                  # not louder than the MDB part (2012-05-05 sadna-2: +6 LU)
+        subprocess.run([c.replace(RAISE, "%s,volume=%.1fdB" % (RAISE, -over)) for c in cmd] + end, check=True)
+    if abs(audio.duration(tmp) - audio.duration(out)) > 0.1:
+        os.remove(tmp)
+        raise RuntimeError("raising the camera sound changed the duration")
+    os.replace(tmp, out)
+    new = loudness(out, "0:%d" % targets[0])
+    row.update(size=os.path.getsize(out), sha1=cut.sha1(out), cut_duration=round(audio.duration(out), 3),
+               camera_raised=[cam, new, ref])
+    log.info("  %s: camera sound raised %.1f -> %.1f LUFS (MDB part %.1f)", row["part_uid"], cam, new, ref)
+
+
 def fill_silent(row, part):
     """put the MDB original-language audio into the src/original-language tracks where the camera is silent"""
     spans = silent_spans(row)
@@ -123,10 +176,7 @@ def fill_silent(row, part):
         return
     out, lead = row["staging"], row.get("lead") or 0.0
     have = langs.cut_langs(out)                      # {stream index: lang}
-    ori = "rus"
-    m = __import__("re").match(r"^mlt([a-z]{3})_s_", row.get("full_name") or "")
-    if m:
-        ori = m.group(1)
+    ori = _original(row)
     streams = sorted(have)                           # audio stream indexes in order
     targets = [i for i in streams if have[i] in ("src", ori)]
     info = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",

@@ -529,9 +529,12 @@ def replace_both(row, dry_run=True):
 
 def purge_muxed(o_name):
     """stp caches per-language downloads (wf-srv /get -> /opt/wfexec/remux.sh) under the FILE NAME in
-    /opt/kmedia/muxed as <lang>_o<rest>[_<quality>].mp4 / .m4a - after a replace they would serve the old file."""
-    rest = o_name[len("mlt_o"):] if o_name.startswith("mlt_o") else o_name[5:]
-    pat = "/opt/kmedia/muxed/[a-z][a-z][a-z]_o%s_*.mp4 /opt/kmedia/muxed/[a-z][a-z][a-z]_o%s.m4a" % (rest, rest)
+    /opt/kmedia/muxed as <lang><rest>[_<quality>].mp4 / .m4a - after a replace they would serve the old file."""
+    # <lang> + the name without "mlt" (remux.sh); names not starting with mlt_o_ were cached as <lang>_o... until
+    # 2026-12-28
+    rests = {o_name[3:], "_o" + o_name[5:]}
+    pat = " ".join("/opt/kmedia/muxed/[a-z][a-z][a-z]%s_*.mp4 /opt/kmedia/muxed/[a-z][a-z][a-z]%s.m4a" % (r, r)
+                   for r in sorted(rests))
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", STP, "rm -fv %s" % pat], capture_output=True, text=True, timeout=120)
     n = len([l for l in r.stdout.splitlines() if l.strip()])
     log.info("muxed cache for %s: %d file(s) removed", o_name, n)

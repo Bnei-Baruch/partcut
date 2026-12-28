@@ -356,7 +356,7 @@ def search_sources(date, rows, parts_by_uid):
         else:
             r.update(status="no_source", reason="not found in any unconverted ShiurBoker/Special original")
         log.info("  %s -> %s %s", r["part_uid"], r["status"], r.get("reason", ""))
-    # report-only: parts still not found -> look in Rawmaterial / LT recordings of the same date
+    # parts still not found -> look in Rawmaterial / LT recordings of the same date (report-only, except congresses)
     for r in rows:
         if r.get("status") not in ("no_source", "no_match") or not r.get("media_path"):
             continue
@@ -370,6 +370,13 @@ def search_sources(date, rows, parts_by_uid):
             continue
         if hit:
             path, t, peak = hit
+            if sources.convertible_congress(path):
+                r.update(status="needs_convert", original=path, original_peak=peak,
+                         reason="part found in unconverted Rawmaterial congress recording %s at %s (peak %.2f)"
+                                % (os.path.basename(path), hms(t), peak))
+                queue_add(path, r["part_uid"], date)
+                log.info("  %s -> %s %s", r["part_uid"], r["status"], r["reason"])
+                continue
             r.update(status="found_in_other", original=path, original_peak=peak,
                      reason="found in %s at %s (peak %.2f) - Rawmaterial/LT, not converted (report only)"
                             % (path.replace(sources.ORIGINAL_ROOT + "/", ""), hms(t), peak))
@@ -986,6 +993,10 @@ def finish_part(row, part, y, m, d):
         ok = False
     row.update(res)
     row["verified"] = ok and row["status"] == "ok"
+    if sources.other_feed(row.get("full")):
+        # camera sound much quieter than the MDB part: raised. After verify(): the changing gain alters the loudness
+        # envelope it compares (2012-05-05 n3: 0.90 -> 0.75, in sync); before the translations (filled from it)
+        feed.raise_level(row)
     langs.add_missing(row, part)
     if row.get("lang_check") not in (None, "ok"):
         row["verified"] = False
