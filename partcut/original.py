@@ -69,7 +69,9 @@ def _find_original(full_path):
         if link and os.path.basename(link)[:-4] == base:
             return link
     for ext in (".mpg", ".mp4", ".mov", ".mxf"):
-        hits = sorted(glob.glob(os.path.join(ORIGINAL_ROOT, "*", "*", base + ext)))
+        # the same name may also be in Rawmaterial (another recording, 2012-07-05 n6): ShiurBoker / Special first
+        hits = sorted(glob.glob(os.path.join(ORIGINAL_ROOT, "*", "*", base + ext)),
+                      key=lambda p: ("/ShiurBoker/" not in p, "/Special/" not in p, p))
         if hits:
             return hits[0]
     return None
