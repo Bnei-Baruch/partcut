@@ -348,6 +348,10 @@ def plan(state, year, month):
         if by_uid[u].get("part_id"):
             unit_ids.setdefault(u, by_uid[u]["part_id"])
     unit_fd = {e["uid"]: str(e.get("film_date") or "")[:10] for c in cols.values() for e in c["entries"]}
+    for u in {u for t in target.values() if t.get("recording") for u in t["units"]}:
+        if u not in unit_fd and unit_ids.get(u):    # in no collection yet (2012-11-17 HzdU1XR5): the date is the unit's own
+            cu = mdb._get("/content_units/%d/" % unit_ids[u]) or {}
+            unit_fd[u] = str((cu.get("properties") or {}).get("film_date") or "")[:10]
     res = []
     for cid, t in target.items():
         c = cols.get(cid)
